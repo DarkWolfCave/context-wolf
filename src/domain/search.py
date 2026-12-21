@@ -122,6 +122,35 @@ class SearchManager:
             # Auto-OR mode: split and join with OR
             return self._auto_or_terms(query)
 
+    # Max plain terms that count for coverage ranking (longer queries are
+    # rare; the cap bounds the per-row work).
+    MAX_COVERAGE_TERMS = 8
+    # order="recent": one matched word is worth this many days of recency
+    RECENT_DECAY_DAYS = 90
+
+    def _coverage_terms(self, query: str) -> List[str]:
+        """Plain terms of an auto-OR query, used to rank by coverage.
+
+        Auto-OR matches an entry that contains ANY of the terms. Ranking those
+        by text score alone lets a short entry with one common term beat the
+        entry that contains most of the terms - and with order="recent" the
+        newest single-term match wins. Counting how many terms an entry
+        matches and ranking by that first puts the entry the query describes
+        on top. Queries with explicit operators, quotes, parentheses or NEAR
+        keep their exact semantics and get no coverage ranking.
+        """
+        q = (query or "").strip()
+        upper = q.upper()
+        if (any(f' {op} ' in upper or upper.startswith(f'{op} ') or upper.endswith(f' {op}')
+                for op in ('OR', 'AND', 'NOT'))
+                or 'NEAR' in upper or '(' in q or ')' in q or '"' in q or "'" in q):
+            return []
+        terms = []
+        for t in q.split():
+            if t and t.lower() not in [x.lower() for x in terms]:
+                terms.append(t)
+        return terms[: self.MAX_COVERAGE_TERMS]
+
     def _quote_special_terms_preserve_operators(self, query: str) -> str:
         """
         Quote special characters while preserving search operators.
@@ -216,7 +245,8 @@ class SearchManager:
         days_back: int = None,
         project: str = None,
         date_from: str = None,
-        date_to: str = None
+        date_to: str = None,
+        order: str = "relevance",
     ) -> List[Dict]:
         """
         Search actions using full-text search or regular SQL.
@@ -229,6 +259,8 @@ class SearchManager:
             project: Filter by project (default: current directory)
             date_from: Start date (YYYY-MM-DD)
             date_to: End date (YYYY-MM-DD)
+            order: "relevance" (default, best text match first) or "recent"
+                (newest first - use it for status questions)
 
         Returns:
             List of matching actions with snippets
@@ -291,6 +323,25 @@ class SearchManager:
             # ts_rank_cd = Cover Density Ranking: rewards proximity of matching terms
             # Normalization 1 = divides by document length (short precise matches rank higher)
             search_query = self._build_search_query(query)
+            cov_terms = self._coverage_terms(query) if len(self._coverage_terms(query)) > 1 else []
+            cov_sql = " + ".join(
+                ["(search_vector @@ plainto_tsquery('english', ?))::int"] * len(cov_terms)
+            )
+            cov_prefix = f"({cov_sql}) DESC, " if cov_terms else ""
+            if order == "recent" and cov_terms:
+                # Coverage minus age: every RECENT_DECAY_DAYS of age cost one
+                # matched word. A newer entry matching one word less beats an
+                # old one matching all words (status questions want the
+                # current state); a much better match still wins over a
+                # slightly newer but weak one. Calibrated on real misses.
+                order_sql = (
+                    f"(({cov_sql}) - (EXTRACT(EPOCH FROM NOW()) - a.timestamp) / "
+                    f"({self.RECENT_DECAY_DAYS} * 86400.0)) DESC, a.timestamp DESC, a.id DESC"
+                )
+            elif order == "recent":
+                order_sql = "a.timestamp DESC, a.id DESC"
+            else:
+                order_sql = cov_prefix + "ts_rank_cd(search_vector, websearch_to_tsquery('english', ?), 1) DESC, a.timestamp DESC"
             sql = f"""
                 SELECT
                     a.id,
@@ -303,11 +354,12 @@ class SearchManager:
                 JOIN projects p ON a.project_id = p.id
                 JOIN action_types at ON a.type_id = at.id
                 WHERE search_vector @@ websearch_to_tsquery('english', ?){where_extra}
-                ORDER BY ts_rank_cd(search_vector, websearch_to_tsquery('english', ?), 1) DESC, a.timestamp DESC
+                ORDER BY {order_sql}
                 LIMIT ?
             """
             extra_params = params[1:] if params else []  # Skip fts_query
-            final_params = tuple([search_query] + extra_params + [search_query, limit])
+            order_params = list(cov_terms) + ([search_query] if "ts_rank_cd" in order_sql else [])
+            final_params = tuple([search_query] + extra_params + order_params + [limit])
             cursor.execute(sql, final_params)
         else:
             where_clause = " WHERE " + " AND ".join(filters) if filters else ""

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import List, Set, Optional, Tuple
 
 from ..core.database import Database
+from ..core.file_guard import FileGuardError, read_text_guarded
 
 
 class IndexingManager:
@@ -232,14 +233,25 @@ class IndexingManager:
         important_sections = self._build_keyword_set(project, custom_keywords)
 
         base_path = Path(directory)
+        base_resolved = base_path.resolve()
         for md_file in base_path.rglob('*.md'):
             try:
                 if any(part in self.SKIP_DIRECTORIES for part in md_file.parts):
                     continue
 
-                # Read content
-                with open(md_file, 'r', encoding='utf-8') as f:
-                    content = f.read()
+                # A symlink must not pull files from outside the indexed folder
+                # into the database (e.g. a link to ~/.ssh/... named *.md).
+                if not md_file.resolve().is_relative_to(base_resolved):
+                    print(f"  ⏭️  Skipped (link outside {base_path}): {md_file}")
+                    continue
+
+                # Same file rules as snippets (secrets, hidden paths outside
+                # repositories, size, binary)
+                try:
+                    content = read_text_guarded(md_file)
+                except FileGuardError as exc:
+                    print(f"  ⏭️  Skipped: {exc}")
+                    continue
 
                 file_hash = hashlib.md5(content.encode('utf-8'), usedforsecurity=False).hexdigest()
 

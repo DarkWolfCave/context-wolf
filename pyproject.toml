@@ -36,7 +36,7 @@ embeddings = [
     "onnxruntime ~=1.20",
     "tokenizers ~=0.21",
     "numpy ~=2.0",
-    "huggingface-hub ~=1.9",
+    "huggingface-hub ~=2.2",
 ]
 dev = [
     "pytest ~=9.0",
@@ -62,6 +62,18 @@ path = "src/version.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src", "mcp_server", "embedding_worker"]
 
+# The SQL migrations live next to the packages (src/core/migrator.py looks
+# for "<site-packages>/migrations"). Without this, an installed CLI
+# (uv tool / pip) never applied a schema migration.
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "migrations"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.uv]
+# Reject every package (also transitive) younger than 7 days when locking -
+# a short quarantine against freshly published malicious releases.
+exclude-newer = "7 days"
+required-version = ">=0.9.17"

@@ -18,4 +18,4 @@ V5.3.0: Surgical note editing (note_edit_string, note_grep, note_show ranges) + 
 V5.3.1: Security update of the bundled PostgreSQL/pgvector image
 """
 
-__version__ = "5.3.1"
+__version__ = "5.4.0"

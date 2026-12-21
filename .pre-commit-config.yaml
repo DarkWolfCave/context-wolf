@@ -1,6 +1,6 @@
-# Empire CI Security Standard (CM #219, Schicht 2)
-# Pre-Commit Secret-Scan via gitleaks — fängt versehentliche Secret-Commits VOR Push ab.
-# Backup-Schicht im CI: gitleaks-action (siehe #219).
+# Secret scan before every commit (gitleaks): catches accidentally committed
+# credentials before they are pushed. Install with: pre-commit install
+# There is no CI scan: this local hook is the only automated layer.
 repos:
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1

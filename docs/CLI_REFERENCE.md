@@ -1,4 +1,4 @@
-# ContextWolf CLI Reference (V5.1.0)
+# ContextWolf CLI Reference
 
 Complete reference for the `cm` command-line interface.
 
@@ -19,6 +19,7 @@ Complete reference for the `cm` command-line interface.
 | Flag | Description |
 |------|-------------|
 | `--version`, `-V` | Show version |
+| `--raw` | Show stored credentials in clear text. By default `cm` masks almost-certain credentials (private keys, API tokens, `token: ...` assignments, passwords in URLs) in everything it prints, like the MCP tools - an AI assistant running `cm` in a shell would otherwise read them. Works in any position: `cm show 12 --raw`. Stored data is never changed. |
 
 ---
 
@@ -37,6 +38,58 @@ cm save <content> [options]
 | `--type`, `-t` | Type: `code`, `decision`, `fix`, `command` |
 | `--project`, `-p` | Project name |
 | `--metadata`, `-m` | JSON metadata string |
+| `--supersedes` | Comma-separated IDs of older entries this entry replaces |
+| `--closes` | Now item / TODO this entry completes: `now:<id>` or `todo:<id>` (repeatable or comma-separated); `none` = nothing completed |
+| `--now-update` | Rename a Now item that stays open: `--now-update 12="only review left"` (repeatable) |
+
+The close check (`cm settings close_check`) applies here as in the MCP tool: in `enforce` mode an entry of type
+feature/fix/decision/test/command/refactor that mentions open Now items or TODOs is not saved (exit code 2)
+until `--closes` / `--now-update` / `--closes none` is given.
+
+### supersede
+
+Mark older entries as superseded by a newer one.
+
+```
+cm supersede <old ids...> --by <new id>
+cm supersede <old ids...> --by <new id> --undo   # remove the link(s)
+```
+
+### history / restore
+
+Deleting entries, notes, Now items, hosts or services and overwriting notes, Now titles or snippets keeps the previous state for 90 days. The list shows a label and the size of each state, never its content.
+
+```
+cm history [--kind note|now_title|now_item|action|infra_host|infra_service|snippet|supersede] [--limit N]
+cm history --purge <history_id>|all     # delete recorded states
+cm restore <history_id>
+```
+
+### settings
+
+Show or change settings stored in the database (shared by all clients).
+
+```
+cm settings                          # show
+cm settings close_check enforce      # off | warn (default) | enforce
+```
+
+### refs-sync
+
+Build or refresh the reference index behind the freshness hints at once (it otherwise fills itself in small steps during normal use).
+
+```
+cm refs-sync
+```
+
+### project-merge
+
+Move all entries of projects into another project. Dry run unless `--apply`.
+
+```
+cm project-merge <source...> --into <target> [--apply]
+cm project-merge --worktrees [--apply]   # <project>-wt-<x> -> <project>
+```
 
 ### search
 
@@ -56,6 +109,9 @@ cm search <query> [options]
 | `--date` | - | Single date (YYYY-MM-DD) |
 | `--project`, `-p` | - | Specific project |
 | `--all`, `-a` | - | Search ALL projects |
+| `--order` | `relevance` | `relevance` or `recent` (newest first) |
+
+Hits are ranked by how many of the query words they contain, then by score (`relevance`) or by recency with age counting against matched words (`recent`). Hits that are superseded or have newer entries on the same topic carry `⚠` lines; mentioned Now items / TODOs show their live status. `cm show` prints the same lines. Up to three notes sharing the query's distinctive words are listed below the hits.
 
 ### smart-search
 
@@ -92,6 +148,8 @@ cm project-delete <name> [--force, -f]
 cm session [--id <session_id>] [--verbose, -v]
 cm stats
 ```
+
+`cm stats` also shows freshness counts for the last 30 days: saves refused / warned by the close check, items closed or renamed in the same call, superseded entries and the hints shown while reading.
 
 ### vacuum
 
@@ -164,6 +222,8 @@ cm snippet-add <file_path> [options]
 | `--tags`, `-t` | Tags (can be repeated) |
 | `--store`, `-s` | Store full file content |
 
+Only ordinary text files are accepted: private keys, `.env` files (except `.env.example` and similar), credential/token data files, hidden paths outside a git repository, macOS `~/Library`, binary files and files over 1 MB are refused with an error.
+
 ### snippet-search
 
 ```
@@ -199,10 +259,16 @@ cm snippet-show auth-middleware --cat
 Track commits and install git hooks.
 
 ```
-cm git-init [--force] [--global]         # Install git hook
+cm git-init [--force] [--global]         # Install git hook (--global: into init.templatedir for new clones)
+cm hooks [folders...] [--depth N] [--apply]   # Report / update the hook in many repositories
+cm hook-flush [--quiet]                  # Record commits queued while the database was unreachable
 cm git-info                              # Show git repository info
 cm commit-info [id] [--hash <sha>] [--last, -l]   # Show commit details
 ```
+
+The hook records commits made in a git worktree under the main repository's name. If the database or `cm`
+is unavailable, the commit is queued (`~/.context/commit-queue.tsv`) and recorded by `cm hook-flush` or
+automatically on the next successful commit; a one-line notice goes to stderr. The hook never fails a commit.
 
 **Examples - Git:**
 
@@ -411,9 +477,12 @@ cm test case-update <test_case_id> [--name] [--desc] [--command] [--cwd] [--time
 ### test exec / run-suite
 
 ```
-cm test exec <test_case_id> [--save-output] [--env KEY=VALUE]
-cm test run-suite <suite_id> [--priority <p>] [--stop-on-fail]
+cm test exec <test_case_id> [--save-output] [--env KEY=VALUE] [--yes]
+cm test run-suite <suite_id> [--priority <p>] [--stop-on-fail] [--yes]
+cm test approve <test_case_id>
 ```
+
+The commands are shown and confirmed before they run (default: no). Commands created or changed with `cm test case-add` / `case-update` are approved for this machine (HMAC with a local key in `~/.context/test-approval.key`); for those, `--yes` skips the question. A command changed anywhere else (GUI, SQL, another machine) is marked "NOT APPROVED" and needs an interactive "y" or `cm test approve <id>` - `--yes` does not bypass that. Test commands do not receive ContextWolf's database password from the environment.
 
 ### test history / stats / failures / flaky / coverage
 
@@ -534,6 +603,7 @@ cm now add <title> [options]
 | `--project`, `-p` | - | Project name (cross-project is fine) |
 | `--link-type` | - | Reference an existing CM entity: `todo`, `action`, `note`, `snippet`, `ai_instruction`, `host`, `service` |
 | `--link-id` | - | ID of the linked entity (required with `--link-type`) |
+| `--status-ref` | - | Status document to keep in sync (path, URL, ...) |
 
 ### now list
 
@@ -550,11 +620,15 @@ cm now list [options]
 | `--all` | - | Include the `done` bucket |
 | `--json` | - | Emit the raw JSON response (the UI contract) |
 
+Under an item whose title may be outdated (a newer entry mentions it after its last change) the text output
+prints `↳ newer entry #N (date) mentions this item ...`.
+
 ### now lifecycle
 
 ```
 cm now show <id>                       # show one item with link payload
 cm now move <id> <bucket>              # bucket: today | week | later
+cm now edit <id> [title] [--status-ref <doc>]   # rename and/or set the status document
 cm now done <id>                       # mark as done (24h holding)
 cm now remove <id>                     # hard-delete (drop, not finish)
 ```

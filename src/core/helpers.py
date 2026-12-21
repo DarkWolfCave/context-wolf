@@ -10,6 +10,78 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 
+def one_line(text, limit: int = 0) -> str:
+    """Render a stored, possibly foreign value on ONE output line.
+
+    Titles, summaries and paths come from the database and may have been
+    written by anyone (GUI, imports, an assistant fed with web content). A
+    newline in such a value would let it start a line of its own that looks
+    like a tool hint ("⚠ SUPERSEDED ...", "status now: ..."). Control
+    characters, line/paragraph separators and runs of whitespace become a
+    single space; ``limit`` > 0 truncates with an ellipsis.
+    """
+    if text is None:
+        return ""
+    import unicodedata
+    cleaned = "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch
+        for ch in str(text)
+    )
+    cleaned = " ".join(cleaned.split())
+    if limit and len(cleaned) > limit:
+        cleaned = cleaned[: limit - 1] + "…"
+    return cleaned
+
+
+def escape_controls(text) -> str:
+    """Escape control and line/paragraph separator characters (tab kept),
+    nothing else - unlike visible(), backslashes stay as they are, so
+    ordinary lines remain byte-exact for copying."""
+    if text is None:
+        return ""
+    import unicodedata
+    out = []
+    for ch in str(text):
+        if ch != "\t" and unicodedata.category(ch) in ("Cc", "Zl", "Zp"):
+            code = ord(ch)
+            out.append(f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def visible(text) -> str:
+    """Show a stored value with every control / format / separator character
+    escaped (\\x1b, \\r, \\u202e ...), so a command shown for confirmation
+    looks exactly like what will run - ANSI escapes or a carriage return
+    cannot hide part of it."""
+    if text is None:
+        return ""
+    import unicodedata
+    out = []
+    for ch in str(text):
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") or ch == "\\":
+            code = ord(ch)
+            out.append("\\\\" if ch == "\\" else (f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+# Upper bound for decompressed content. Stored blobs can be written by other
+# clients (GUI, direct SQL); a tiny zlib bomb must not exhaust memory.
+MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+
+
+def bounded_decompress(blob: bytes, limit: int = MAX_DECOMPRESSED_BYTES) -> bytes:
+    """zlib.decompress with an output limit; raises ValueError beyond it."""
+    d = zlib.decompressobj()
+    out = d.decompress(blob, limit)
+    if d.unconsumed_tail:
+        raise ValueError(f"compressed content expands beyond {limit} bytes")
+    return out + d.flush()
+
+
 class ContentCompressor:
     """
     Handle content compression for large texts.
@@ -52,7 +124,7 @@ class ContentCompressor:
             Decompressed text or original content
         """
         if compressed:
-            return zlib.decompress(compressed).decode('utf-8')
+            return bounded_decompress(compressed).decode('utf-8')
         return content or ''
 
 

@@ -28,6 +28,10 @@ from ..features.test_reporting import TestReporter
 from ..features.infrastructure import InfrastructureManager
 from ..features.now import NowManager, NowLimitExceeded
 from ..features.pinned import PinnedManager
+from ..domain.freshness import FreshnessManager, CLOSE_CHECK_MODES
+from ..features.state_sync import StateSync
+from ..core.helpers import one_line, visible
+from ..features.test_approval import ApprovalConflict, ApprovalKeyError
 
 
 class CommandHandlers:
@@ -68,6 +72,7 @@ class CommandHandlers:
         self.infrastructure = InfrastructureManager(db)
         self.now = NowManager(db)
         self.pinned = PinnedManager(db)
+        self.freshness = FreshnessManager(db)
 
         # Indexing needs save callback from actions
         self.indexing = IndexingManager(
@@ -99,32 +104,224 @@ class CommandHandlers:
     # ==================== CORE COMMANDS ====================
 
     def handle_save(self, args):
-        action_id = self.actions.save(
-            args.content,
-            action_type=args.type or 'general',
-            project=args.project,
-            metadata=args.metadata
+        closes = []
+        for raw in args.closes or []:
+            closes.extend(x.strip() for x in raw.split(',') if x.strip())
+        supersedes = [x.strip() for x in (args.supersedes or '').split(',') if x.strip()]
+        now_updates = {}
+        for raw in args.now_update or []:
+            if '=' not in raw:
+                print(f"❌ --now-update expects ID=TITLE, got: {raw}")
+                sys.exit(1)
+            key, title = raw.split('=', 1)
+            now_updates[key.strip()] = title.strip()
+
+        sync = StateSync(self.db, self.actions, self.now, self.todos, self.freshness)
+        result = sync.save(
+            content=args.content,
+            type_=args.type or 'general',
+            project=args.project or Path.cwd().name,
+            supersedes=supersedes,
+            closes=closes,
+            now_updates=now_updates,
+            style="cli",
+            metadata=args.metadata,
         )
+        action_id = result["saved_id"]
+        if not action_id:
+            for line in result["lines"]:
+                print(line)
+            if result["lines"] and result["lines"][0].startswith("NOT SAVED"):
+                sys.exit(2)
+            return
 
-        if action_id > 0:
-            print(f"✅ Saved (ID: {action_id})")
+        print(f"✅ Saved (ID: {action_id})")
+        for line in result["lines"][1:]:
+            print(line)
 
-            # Check for git hook
-            if self.git_integration and not hasattr(self, '_git_check_done'):
-                self._git_check_done = True
-                try:
-                    self.git_integration.check_and_prompt()
-                except Exception:
-                    pass
-
-            # Warn once per day if the embedding worker looks stale
+        # Check for git hook
+        if self.git_integration and not hasattr(self, '_git_check_done'):
+            self._git_check_done = True
             try:
-                from ..core.embedding_health import check_and_mark_warned
-                stale_msg = check_and_mark_warned(self.db)
-                if stale_msg:
-                    print(f"⚠️  {stale_msg}")
+                self.git_integration.check_and_prompt()
             except Exception:
                 pass
+
+        # Warn once per day if the embedding worker looks stale
+        try:
+            from ..core.embedding_health import check_and_mark_warned
+            stale_msg = check_and_mark_warned(self.db)
+            if stale_msg:
+                print(f"⚠️  {stale_msg}")
+        except Exception:
+            pass
+
+    def handle_supersede(self, args):
+        if args.undo:
+            for old in args.old_ids:
+                if self.freshness.unsupersede(old, args.new_id):
+                    print(f"✅ #{old} is no longer marked as superseded by #{args.new_id}")
+                else:
+                    print(f"❌ #{old} is not marked as superseded by #{args.new_id}")
+            return
+        ok, errors = self.freshness.supersede(args.old_ids, args.new_id)
+        if ok:
+            print(f"✅ #{args.new_id} now supersedes " + ", ".join(f"#{i}" for i in ok))
+        for err in errors:
+            print(f"❌ {err}")
+
+    def handle_refs_sync(self, args):
+        import time as _time
+        pending = self.freshness.pending_index()
+        print(f"Entries to index: {pending}")
+        t0 = _time.time()
+        done = self.freshness.sync_refs(force=True, max_rows=None)
+        print(f"✅ Indexed {done} entries in {_time.time() - t0:.1f}s"
+              + ("" if done or not pending else " (another client is indexing right now - try again shortly)"))
+
+    def handle_history(self, args):
+        from ..features.history import HistoryManager
+        hm = HistoryManager(self.db)
+        if args.purge:
+            if args.purge == "all":
+                print(f"🗑️  {hm.purge()} recorded state(s) deleted")
+            else:
+                try:
+                    print(f"🗑️  {hm.purge(int(args.purge))} recorded state(s) deleted")
+                except ValueError:
+                    print("❌ --purge expects an ID or 'all'")
+                    sys.exit(1)
+            return
+        rows = hm.list(kind=args.kind, limit=args.limit)
+        if not rows:
+            print("No recorded changes")
+            return
+        for r in rows:
+            when = datetime.fromtimestamp(r['ts']).strftime('%Y-%m-%d %H:%M')
+            state = "  (restored)" if r['restored_at'] else ""
+            preview = hm.preview(r)
+            print(f"#{r['id']:>5} {when} {visible(r['kind']):<13} {visible(r['operation']):<11} item {r['item_id']}{state}  {preview}")
+        print("\nRestore with: cm restore <id>")
+
+    def handle_restore(self, args):
+        from ..features.history import HistoryManager
+        try:
+            print("✅ " + HistoryManager(self.db).restore(args.history_id))
+        except Exception as e:
+            print(f"❌ Not restored: {e}")
+            sys.exit(1)
+
+    def handle_settings(self, args):
+        if not args.key:
+            print(f"close_check = {self.freshness.close_check_mode()}   "
+                  f"(off | warn | enforce; default when unset: warn)")
+            return
+        if args.value is None:
+            print(f"{args.key} = {self.freshness.close_check_mode()}")
+            return
+        try:
+            mode = self.freshness.set_close_check_mode(args.value)
+        except (ValueError, RuntimeError) as e:
+            print(f"❌ {e}")
+            sys.exit(1)
+        print(f"✅ close_check = {mode}")
+
+    def handle_hooks(self, args):
+        from ..features.git_integration import find_repositories
+        gi = self.git_integration
+        repos = find_repositories(args.paths or ['.'], depth=args.depth)
+        if not repos:
+            print("No git repositories found")
+            return
+        counts = {}
+        for repo in repos:
+            state = gi.hook_state(repo)
+            counts[state] = counts.get(state, 0) + 1
+            action = ""
+            if state in ('outdated', 'missing') and args.apply:
+                ok = gi.install_hook(repo, quiet=True)
+                action = " -> updated" if ok else " -> FAILED"
+            elif state in ('outdated', 'missing'):
+                action = " (would update)"
+            elif state == 'foreign':
+                action = " (other post-commit hook, left alone)"
+            print(f"{state:<9} {repo}{action}")
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+        print(f"\n{len(repos)} repositories: {summary}")
+        if not args.apply and (counts.get('outdated') or counts.get('missing')):
+            print("Run again with --apply to install/update the ContextWolf hook.")
+
+    def handle_project_merge(self, args):
+        import re as _re
+        cursor = self.db.conn.cursor()
+        projects = {r['name']: r['id'] for r in cursor.execute("SELECT id, name FROM projects").fetchall()}
+        pairs = []
+        if args.worktrees:
+            for name in sorted(projects):
+                m = _re.match(r'^(?P<base>.+?)-wt-.+$', name)
+                if m and m.group('base') in projects:
+                    pairs.append((name, m.group('base')))
+            unmatched = sorted(
+                n for n in projects
+                if '-wt-' in n and not any(src == n for src, _ in pairs)
+            )
+        else:
+            if not args.sources or not args.target:
+                print("❌ Give source projects and --into <target>, or use --worktrees")
+                sys.exit(1)
+            missing = [n for n in args.sources if n not in projects]
+            if missing:
+                print(f"❌ Unknown project(s): {', '.join(missing)}")
+                sys.exit(1)
+            pairs = [(n, args.target) for n in args.sources if n != args.target]
+            unmatched = []
+
+        fk_cols = cursor.execute("""
+            SELECT kcu.table_name, kcu.column_name
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.key_column_usage kcu
+              ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+            JOIN information_schema.constraint_column_usage ccu
+              ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
+            WHERE tc.constraint_type = 'FOREIGN KEY' AND ccu.table_name = 'projects'
+              AND ccu.column_name = 'id' AND tc.table_schema = 'public'
+        """).fetchall()
+        columns = sorted({(r['table_name'], r['column_name']) for r in fk_cols})
+        # actions.project_id has no FK in older schemas - always include it
+        if ('actions', 'project_id') not in columns:
+            columns.append(('actions', 'project_id'))
+
+        if not pairs:
+            print("Nothing to merge")
+        total = 0
+        for src, dst in pairs:
+            src_id = projects[src]
+            counts = []
+            for table, col in columns:
+                n = cursor.execute(
+                    f'SELECT COUNT(*) AS c FROM "{table}" WHERE "{col}" = ?', (src_id,)
+                ).fetchone()['c']
+                if n:
+                    counts.append(f"{table}={n}")
+                    total += n
+            print(f"{'MERGE' if args.apply else 'would merge'}: {src} -> {dst}  ({', '.join(counts) or 'empty'})")
+            if args.apply:
+                dst_id = self.db.get_or_create_project(dst)
+                cursor.execute("BEGIN")
+                try:
+                    for table, col in columns:
+                        cursor.execute(f'UPDATE "{table}" SET "{col}" = ? WHERE "{col}" = ?', (dst_id, src_id))
+                    cursor.execute("DELETE FROM projects WHERE id = ?", (src_id,))
+                    cursor.execute("COMMIT")
+                except Exception as e:
+                    cursor.execute("ROLLBACK")
+                    print(f"   ❌ rolled back: {e}")
+        if unmatched:
+            print(f"\nWorktree-like projects without a matching main project (merge manually with --into):")
+            for n in unmatched:
+                print(f"  {n}")
+        if not args.apply and pairs:
+            print(f"\nDry run: {len(pairs)} project(s), {total} rows. Run again with --apply to merge.")
 
     def handle_index(self, args):
         count = self.indexing.index_md_files(args.directory)
@@ -166,6 +363,18 @@ class CommandHandlers:
         db_size_mb = stats['db_size'] / (1024 * 1024)
         print(f"DB Size:   {db_size_mb:.2f} MB")
         print()
+
+        fs = self.freshness.event_stats(days=30)
+        if fs.get("available"):
+            k = fs["kinds"]
+            print(f"🔎 Freshness (last 30 days, close_check={fs['close_check']}, recorded since {fs['since'] or '-'})")
+            print(f"   Saves refused (enforce):   {k.get('refused', 0)}")
+            print(f"   Saves warned (warn):       {k.get('warned', 0)}")
+            print(f"   Related open items listed: {k.get('soft_hint', 0)}")
+            print(f"   Items closed / renamed:    {k.get('closed', 0)} / {k.get('renamed', 0)}   (closes=none: {k.get('closes_none', 0)})")
+            print(f"   Entries superseded:        {k.get('superseded', 0)}")
+            print(f"   Read hints shown:          newer {k.get('hint_newer', 0)}, superseded {k.get('hint_superseded', 0)}, live status {k.get('hint_status', 0)}, note lines {k.get('hint_note_line', 0)}")
+            print()
 
     def handle_tool_stats(self, args):
         """Handle tool-stats command for MCP tool usage analytics"""
@@ -221,19 +430,37 @@ class CommandHandlers:
             days_back=args.days,
             project=project,
             date_from=date_from,
-            date_to=date_to
+            date_to=date_to,
+            order=args.order,
         )
+
+        try:
+            from ..features.notes import NotesManager
+            notes = NotesManager(self.db).match_notes(args.query, project_name=project, limit=3)
+        except Exception:
+            notes = []
 
         if not results:
             print("No results found")
+            for n in notes:
+                print(f"   📝 note #{n['id']}: {one_line(n['title'], 150)} ({n['cov']}/{n['terms']} words)")
             return
 
         print(f"\n🔍 Found: {len(results)} entries\n")
+        hints = self.freshness.annotate([e['id'] for e in results])
+        self.freshness.log_hints(hints, "cm search")
 
         for entry in results:
             timestamp = datetime.fromtimestamp(entry['timestamp']).strftime('%Y-%m-%d %H:%M')
             print(f"#{entry['id']} | {timestamp} | [{entry['type']}] {entry['project']}")
             print(f"   {entry['snippet']}")
+            for line in hints.get(entry['id'], []):
+                print(f"   {line}")
+            print()
+        if notes:
+            print("📝 Notes sharing the distinctive words (open them with the MCP tool note_show or in the GUI):")
+            for n in notes:
+                print(f"   note #{n['id']}: {one_line(n['title'], 150)} ({n['cov']}/{n['terms']} words)")
             print()
 
     def handle_smart_search(self, args):
@@ -314,6 +541,11 @@ class CommandHandlers:
         print(f"🏷️  Type:     [{entry['type']}]")
         print(f"📊 Session:  {entry['session_id']}")
         print(f"📝 Summary:  {entry['summary']}")
+        for line in self.freshness.annotate([entry['id']], per_anchor=3).get(entry['id'], []):
+            print(f"   {line}")
+        older = self.freshness.supersedes_of(entry['id'])
+        if older:
+            print("   supersedes: " + ", ".join(f"#{o['id']}" for o in older[:8]))
 
         if entry['content']:
             print(f"\n💬 Full content:")
@@ -445,6 +677,9 @@ class CommandHandlers:
             print(f"✅ Snippet saved (ID: {snippet_id})")
         except FileNotFoundError as e:
             print(f"❌ {e}")
+            sys.exit(1)
+        except ValueError as e:  # FileGuardError: secret / hidden / binary / too large
+            print(f"❌ Snippet not added: {e}")
             sys.exit(1)
 
     def handle_snippet_search(self, args):
@@ -610,8 +845,8 @@ class CommandHandlers:
 
         try:
             if args.global_template:
-                print("🔧 Installing Git hook globally...")
-                print("❌ Global installation not yet implemented")
+                print("🔧 Installing Git hook into the global git template...")
+                self.git_integration.setup_global_template()
             else:
                 if self.git_integration.install_hook(force=args.force):
                     print("✅ Git hook installed!")
@@ -1265,6 +1500,7 @@ class CommandHandlers:
             'case-update': self.handle_test_case_update,
             'exec': self.handle_test_exec,
             'run-suite': self.handle_test_run_suite,
+            'approve': self.handle_test_approve,
             'history': self.handle_test_history,
             'stats': self.handle_test_stats,
             'failures': self.handle_test_failures,
@@ -1361,7 +1597,7 @@ class CommandHandlers:
             test_id = self.test_manager.add_test_case(
                 suite_id=args.suite_id,
                 name=args.name,
-                command=args.command,
+                command=args.test_command_line,
                 description=args.desc,
                 working_directory=args.cwd,
                 timeout=args.timeout,
@@ -1371,10 +1607,10 @@ class CommandHandlers:
             )
             print(f"✅ Test Case created: ID {test_id}")
             print(f"   Name: {args.name}")
-            print(f"   Command: {args.command}")
+            print(f"   Command: {args.test_command_line}")
             print(f"   Timeout: {args.timeout}s")
             print(f"   Expected Exit Code: {args.exit_code}")
-        except ValueError as e:
+        except (ValueError, ApprovalConflict, ApprovalKeyError) as e:
             print(f"❌ Error: {e}")
             sys.exit(1)
 
@@ -1409,8 +1645,8 @@ class CommandHandlers:
             updates = {}
             if hasattr(args, 'name') and args.name:
                 updates['name'] = args.name
-            if hasattr(args, 'command') and args.command:
-                updates['command'] = args.command
+            if getattr(args, 'test_command_line', None):
+                updates['command'] = args.test_command_line
             if hasattr(args, 'desc') and args.desc:
                 updates['description'] = args.desc
             if hasattr(args, 'cwd') and args.cwd:
@@ -1436,6 +1672,8 @@ class CommandHandlers:
 
             if success:
                 print(f"✅ Test Case {args.test_case_id} updated")
+                if getattr(self.test_manager, "last_update_needs_approval", False):
+                    print(f"⚠️  Not approved: the other field was not approved before. Review it: cm test approve {args.test_case_id}")
                 for key, value in updates.items():
                     if key == 'command' and len(str(value)) > 60:
                         print(f"   {key}: {str(value)[:60]}...")
@@ -1444,14 +1682,59 @@ class CommandHandlers:
             else:
                 print(f"❌ No changes made")
 
-        except ValueError as e:
+        except (ValueError, ApprovalConflict, ApprovalKeyError) as e:
             print(f"❌ Error: {e}")
+            sys.exit(1)
+
+    def _confirm_test_commands(self, states, assume_yes: bool) -> bool:
+        """Show the commands about to run and ask (default: no).
+
+        Commands approved on this machine may skip the prompt with --yes;
+        unapproved ones (changed outside cm, created elsewhere) always need an
+        interactive "y" and are then approved.
+        """
+        unapproved = [s for s in states if not s["approved"]]
+        print("Commands to run (control characters shown escaped):")
+        for s in states:
+            mark = "" if s["approved"] else "   ⚠ NOT APPROVED on this machine (new, or changed outside cm)"
+            cwd = f"  (in {visible(s['working_directory'])})" if s.get("working_directory") else ""
+            print(f"  #{s['id']} {visible(s['name'])}: {visible(s['command'])}{cwd}{mark}")
+        if assume_yes and not unapproved:
+            return True
+        if not sys.stdin.isatty():
+            print("❌ Not confirmed: no terminal to ask. Approved commands run with --yes; "
+                  "unapproved ones need: cm test approve <id>")
+            return False
+        answer = input("Run these commands? [y/N]: ").strip().lower()
+        if answer != "y":
+            print("❌ Cancelled")
+            return False
+        from ..features.test_approval import ApprovalConflict
+        for s in unapproved:
+            try:
+                self.test_runner.approve_values(s)  # exactly what was shown
+            except ApprovalConflict as e:
+                print(f"❌ {e}")
+                return False
+        return True
+
+    def handle_test_approve(self, args):
+        """Review a test command and approve it for this machine"""
+        try:
+            state = self.test_runner.approval_state(args.test_case_id)
+        except ValueError as e:
+            print(f"❌ {e}")
+            sys.exit(1)
+        if state["approved"]:
+            print(f"✅ Test case {state['id']} is already approved on this machine:\n  {visible(state['command'])}")
+            return
+        if self._confirm_test_commands([state], assume_yes=False):
+            print(f"✅ Test case {state['id']} approved")
+        else:
             sys.exit(1)
 
     def handle_test_exec(self, args):
         """Execute a test case"""
-        print(f"🧪 Executing test case {args.test_case_id}...")
-
         # Parse environment variables
         env = {}
         if args.env:
@@ -1461,10 +1744,15 @@ class CommandHandlers:
                     env[key] = value
 
         try:
+            state = self.test_runner.approval_state(args.test_case_id)
+            if not self._confirm_test_commands([state], assume_yes=args.yes):
+                sys.exit(1)
+            print(f"🧪 Executing test case {args.test_case_id}...")
             result = self.test_runner.execute_test_case(
                 test_case_id=args.test_case_id,
                 environment=env if env else None,
-                save_full_output=args.save_output
+                save_full_output=args.save_output,
+                expected=state,
             )
 
             # Display result
@@ -1497,6 +1785,11 @@ class CommandHandlers:
             print("No active test cases found in this suite")
             return
 
+        states = [self.test_runner.approval_state(t['id']) for t in tests]
+        if not self._confirm_test_commands(states, assume_yes=args.yes):
+            sys.exit(1)
+        shown = {s['id']: s for s in states}
+
         print(f"🚀 Running {len(tests)} tests...")
 
         passed = 0
@@ -1504,10 +1797,10 @@ class CommandHandlers:
         errors = 0
 
         for test in tests:
-            print(f"\n🧪 {test['name']}...", end=" ", flush=True)
+            print(f"\n🧪 {visible(test['name'])}...", end=" ", flush=True)
 
             try:
-                result = self.test_runner.execute_test_case(test['id'])
+                result = self.test_runner.execute_test_case(test['id'], expected=shown[test['id']])
 
                 if result.status == 'passed':
                     print("✅")
@@ -1974,6 +2267,7 @@ class CommandHandlers:
                 project_name=args.project,
                 linked_type=args.link_type,
                 linked_id=args.link_id,
+                status_ref=args.status_ref,
             )
             link_info = f" -> {args.link_type}#{args.link_id}" if args.link_type else ""
             project_info = f" [{args.project}]" if args.project else ""
@@ -1997,6 +2291,7 @@ class CommandHandlers:
         items = data['items']
         counts = data['counts']
         limits = data['limits']
+        activity = self.freshness.now_activity(items) if items else {}
 
         if not items:
             print("No Now items")
@@ -2025,6 +2320,10 @@ class CommandHandlers:
 
                 project_str = f" [{item['project']}]" if item.get('project') else ""
                 print(f"  #{item['id']:>4} {item['title']}{project_str}{link_str}")
+                latest = activity.get(item['id'])
+                if latest and latest.get('newer_than_item') and item['bucket'] != 'done':
+                    print(f"         ↳ newer entry #{latest['id']} ({latest['at']}) mentions this item "
+                          f"- title/status may be outdated: {latest['summary'][:80]}")
 
         print()
         cap_summary = ", ".join(
@@ -2038,6 +2337,7 @@ class CommandHandlers:
         if not item:
             print(f"❌ Now item #{args.id} not found")
             return
+        item['latest_entry'] = self.freshness.now_activity([item]).get(item['id'])
         print(json.dumps(item, indent=2, default=str))
 
     def _now_move(self, args):
@@ -2053,11 +2353,21 @@ class CommandHandlers:
             print(f"❌ {e}")
 
     def _now_edit(self, args):
+        if args.title is None and args.status_ref is None:
+            print("❌ Give a new title and/or --status-ref")
+            return
         try:
-            result = self.now.edit_title(args.id, args.title)
-            print(f"✅ Now item #{args.id} renamed: {result['title']}")
+            if args.title is not None:
+                result = self.now.edit_title(args.id, args.title)
+                print(f"✅ Now item #{args.id} renamed: {result['title']}")
+            if args.status_ref is not None:
+                result = self.now.set_status_ref(args.id, args.status_ref)
+                print(f"✅ Now item #{args.id} status document: {result['status_ref'] or '(cleared)'}")
         except ValueError as e:
             print(f"❌ {e}")
+            return
+        for line in self.freshness.followups_for_now([args.id]):
+            print(f"   keep in sync: {line}")
 
     def _now_done(self, args):
         try:
@@ -2065,6 +2375,9 @@ class CommandHandlers:
             print(f"✅ Now item #{args.id} marked done")
         except ValueError as e:
             print(f"❌ {e}")
+            return
+        for line in self.freshness.followups_for_now([args.id]):
+            print(f"   keep in sync: {line}")
 
     def _now_remove(self, args):
         try:
@@ -2138,6 +2451,13 @@ def dispatch_command(args, handlers: CommandHandlers):
         'infra': handlers.handle_infra,
         'now': handlers.handle_now,
         'pinned': handlers.handle_pinned,
+        'supersede': handlers.handle_supersede,
+        'settings': handlers.handle_settings,
+        'refs-sync': handlers.handle_refs_sync,
+        'history': handlers.handle_history,
+        'restore': handlers.handle_restore,
+        'hooks': handlers.handle_hooks,
+        'project-merge': handlers.handle_project_merge,
     }
 
     if not args.command:

@@ -12,6 +12,64 @@ from typing import List, Dict, Optional
 from ..core.database import Database
 
 
+GREP_MAX_PATTERN = 200
+# Only the first GREP_MAX_LINE characters of a line are searched.
+GREP_MAX_LINE = 5000
+# Wall-clock limit for one regex search over a note.
+GREP_TIMEOUT_S = 3.0
+_REGEX_CHARS = set(".^$*+?{}[]\\|()")
+
+# note_grep patterns come from the model and may be steered by injected text.
+# Python's re cannot be interrupted and no pattern filter catches every form of
+# catastrophic backtracking, so regex searches run in a child process that is
+# killed after GREP_TIMEOUT_S. Plain words are searched in-process.
+_GREP_CHILD = r"""
+import json, re, sys
+d = json.load(sys.stdin)
+rx = re.compile(d["p"], re.IGNORECASE if d["i"] else 0)
+m = d["m"]
+json.dump([n for n, line in enumerate(d["l"]) if rx.search(line, 0, m)], sys.stdout)
+"""
+
+
+def _compile_grep_pattern(pattern: str, ignore_case: bool):
+    """Validate a note_grep pattern (length, syntax); returns the compiled
+    regex, which is only used for validation and never run in-process."""
+    if pattern is None or len(pattern) > GREP_MAX_PATTERN:
+        raise ValueError(f"Pattern too long (max {GREP_MAX_PATTERN} characters)")
+    try:
+        return re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex pattern: {exc}")
+
+
+def _grep_line_indices(pattern: str, ignore_case: bool, lines: List[str]) -> List[int]:
+    """Indices of lines matching pattern (re.search semantics, first
+    GREP_MAX_LINE characters of each line)."""
+    _compile_grep_pattern(pattern, ignore_case)
+    if not set(pattern) & _REGEX_CHARS:
+        needle = pattern.casefold() if ignore_case else pattern
+        return [i for i, line in enumerate(lines)
+                if needle in (line[:GREP_MAX_LINE].casefold() if ignore_case else line[:GREP_MAX_LINE])]
+    import json
+    import subprocess
+    import sys
+    payload = json.dumps({"p": pattern, "i": bool(ignore_case), "m": GREP_MAX_LINE, "l": lines})
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _GREP_CHILD],
+            input=payload, capture_output=True, text=True, timeout=GREP_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(
+            f"Pattern took longer than {GREP_TIMEOUT_S:g}s and was stopped - "
+            "simplify it (e.g. a plain word or [abc]+)"
+        )
+    if proc.returncode != 0:
+        raise ValueError("Pattern search failed")
+    return [int(i) for i in json.loads(proc.stdout or "[]")]
+
+
 class NotesManager:
     """
     Manages Markdown notes linked to projects.
@@ -157,6 +215,13 @@ class NotesManager:
         set_parts.append("updated_at = NOW()")
 
         params.append(note_id)
+
+        previous = cursor.execute(
+            "SELECT id, project_id, title, content, tags, created_at, updated_at FROM notes WHERE id = ?",
+            (note_id,),
+        ).fetchone()
+        if previous:
+            self._history().record("note", note_id, "edit", dict(previous))
 
         cursor.execute(
             f"UPDATE notes SET {', '.join(set_parts)} WHERE id = ?",
@@ -313,16 +378,12 @@ class NotesManager:
         if not note:
             raise ValueError(f"Note #{note_id} not found")
 
-        try:
-            rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
-        except re.error as exc:
-            raise ValueError(f"Invalid regex pattern: {exc}")
-
+        # very long lines are only searched up to GREP_MAX_LINE characters
         lines = (note["content"] or "").split("\n")
         total = len(lines)
         context = max(0, int(context))
 
-        match_idx = [i for i, line in enumerate(lines) if rx.search(line)]
+        match_idx = _grep_line_indices(pattern, ignore_case, lines)
         match_count = len(match_idx)
         truncated = match_count > max_matches
         used = match_idx[:max_matches]
@@ -404,6 +465,7 @@ class NotesManager:
         project_name: Optional[str] = None,
         tags: Optional[str] = None,
         limit: int = 20,
+        order: str = "updated",
     ) -> List[Dict]:
         """
         Search and list notes.
@@ -449,11 +511,98 @@ class NotesManager:
             FROM notes n
             LEFT JOIN projects p ON n.project_id = p.id
             WHERE {' AND '.join(where_parts)}
-            ORDER BY n.updated_at DESC
+            ORDER BY {"n.created_at" if order == "created" else "n.updated_at"} DESC
             LIMIT ?
         """, params).fetchall()
 
         return [dict(row) for row in rows]
+
+    # A note word counts as distinctive when at most this share of all notes
+    # contains it (and at least ``_RARE_MIN`` notes are always allowed).
+    _RARE_SHARE = 0.10
+    _RARE_MIN = 3
+
+    def match_notes(
+        self,
+        query: str,
+        project_name: Optional[str] = None,
+        limit: int = 3,
+    ) -> List[Dict]:
+        """Notes that match the distinctive words of a query (for context_search).
+
+        Notes are not part of the entries' full-text index, so a session that
+        only used context_search never saw them. The query is reduced to German
+        word stems (``notes.search_tsv``, migration 011); stems that occur in
+        many notes ("neu", "app", "pro") are ignored, as is everything when
+        nothing distinctive is left. A note must contain at least two of the
+        remaining stems - or the single one, when that is very rare. Ranked by
+        stems matched, then stems in the title, then last update.
+        """
+        self._ensure_table()
+        if not (query or "").strip():
+            return []
+        cur = self.conn.cursor()
+        try:
+            lexemes = [
+                r["w"] for r in cur.execute(
+                    "SELECT w FROM unnest(tsvector_to_array(to_tsvector('german', ?))) AS w",
+                    (query,),
+                ).fetchall()
+                if "-" not in r["w"] and len(r["w"]) >= 3
+            ][:8]
+            if not lexemes:
+                return []
+            total = cur.execute("SELECT COUNT(*) AS c FROM notes").fetchone()["c"] or 0
+            rare = max(self._RARE_MIN, int(self._RARE_SHARE * total))
+            df = {
+                r["w"]: int(r["c"]) for r in cur.execute(
+                    """
+                    SELECT w, (SELECT COUNT(*) FROM notes WHERE search_tsv @@ plainto_tsquery('simple', w)) AS c
+                    FROM unnest(?::text[]) AS w
+                    """,
+                    (lexemes,),
+                ).fetchall()
+            }
+        except Exception:
+            # migration 011 missing or unexpected input - notes are an extra, never an error
+            return []
+
+        keep = [w for w in lexemes if 1 <= df.get(w, 0) <= rare]
+        if not keep:
+            return []
+        if len(keep) == 1 and df[keep[0]] > self._RARE_MIN:
+            return []  # a single, merely uncommon word is not enough
+        need = 1 if len(keep) == 1 else 2
+
+        cov = " + ".join(["(n.search_tsv @@ plainto_tsquery('simple', ?))::int"] * len(keep))
+        title_cov = " + ".join(
+            ["(to_tsvector('german', coalesce(n.title, '')) @@ plainto_tsquery('simple', ?))::int"] * len(keep)
+        )
+        any_match = " || ".join(["plainto_tsquery('simple', ?)"] * len(keep))
+        params: List = list(keep) + list(keep) + list(keep)
+        project_filter = ""
+        if project_name and project_name not in ("all", "current"):
+            project_filter = "AND p.name = ?"
+            params.append(project_name)
+        params += [need, int(limit)]
+        rows = cur.execute(
+            f"""
+            SELECT * FROM (
+                SELECT n.id, n.title, p.name AS project, n.updated_at,
+                       ({cov}) AS cov, ({title_cov}) AS title_cov
+                FROM notes n LEFT JOIN projects p ON n.project_id = p.id
+                WHERE n.search_tsv @@ ({any_match}) {project_filter}
+            ) x
+            WHERE x.cov >= ?
+            ORDER BY x.cov DESC, x.title_cov DESC, x.updated_at DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        out = [dict(r) for r in rows]
+        for r in out:
+            r["terms"] = len(keep)
+        return out
 
     def delete_note(self, note_id: int) -> bool:
         """
@@ -475,6 +624,18 @@ class NotesManager:
         if not existing:
             raise ValueError(f"Note #{note_id} not found")
 
+        previous = cursor.execute(
+            "SELECT id, project_id, title, content, tags, created_at, updated_at FROM notes WHERE id = ?",
+            (note_id,),
+        ).fetchone()
+        self._history().record("note", note_id, "delete", dict(previous))
         cursor.execute("DELETE FROM notes WHERE id = ?", (note_id,))
         self.conn.commit()
         return True
+
+    def _history(self):
+        if getattr(self, "_history_mgr", None) is None:
+            from .history import HistoryManager
+            self._history_mgr = HistoryManager(self.db)
+        return self._history_mgr
+

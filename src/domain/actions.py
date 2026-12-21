@@ -6,6 +6,7 @@ Architecture: Domain Layer (depends only on Core, not on Features/CLI)
 """
 
 import json
+import sys
 import hashlib
 from pathlib import Path
 from datetime import datetime
@@ -103,7 +104,7 @@ class ActionManager:
             (content_hash,)
         )
         if existing:
-            print(f"⏭️  Exact duplicate skipped (same content already saved)")
+            print("⏭️  Exact duplicate skipped (same content already saved)", file=sys.stderr)
             return 0
 
         if self.duplicate_detector:
@@ -154,7 +155,48 @@ class ActionManager:
 
         self.conn.commit()
 
+        # Index the identifiers this entry mentions (freshness hints). Must
+        # never break saving - FreshnessManager swallows its own errors.
+        try:
+            self._freshness().index_action(action_id, content, metadata, content_hash)
+        except Exception:
+            pass
+
         return action_id
+
+    def _record_deletion(self, entry_id: int) -> None:
+        """Keep the entry's previous state for `cm restore` (change_history)."""
+        from ..features.history import HistoryManager
+        row = self._fetchone(
+            "SELECT id, timestamp, type_id, project_id, session_id, summary, importance, metadata "
+            "FROM actions WHERE id = ?", (entry_id,))
+        if not row:
+            return
+        content_row = self._fetchone(
+            "SELECT content, content_compressed, content_hash FROM action_content WHERE action_id = ?",
+            (entry_id,))
+        snap = dict(row)
+        if content_row:
+            snap["content"] = ContentCompressor.decompress(content_row["content"], content_row["content_compressed"])
+            snap["content_hash"] = content_row["content_hash"]
+        todo = self._fetchone(
+            "SELECT status, priority, category, completed_at FROM todo_metadata WHERE action_id = ?", (entry_id,))
+        if todo:
+            snap["todo"] = dict(todo)
+        try:
+            links = self._fetchall(
+                "SELECT old_id, new_id, created_at FROM action_supersedes WHERE old_id = ? OR new_id = ?",
+                (entry_id, entry_id))
+            snap["supersedes"] = [dict(r) for r in links]
+        except Exception:
+            snap["supersedes"] = []
+        HistoryManager(self.db).record("action", entry_id, "delete", snap)
+
+    def _freshness(self):
+        if getattr(self, "_freshness_mgr", None) is None:
+            from .freshness import FreshnessManager
+            self._freshness_mgr = FreshnessManager(self.db)
+        return self._freshness_mgr
 
     def get_entry(self, entry_id: int) -> Optional[Dict[str, Any]]:
         """
@@ -179,6 +221,7 @@ class ActionManager:
                 ac.content,
                 ac.content_compressed,
                 {datetime_expr} as created_at,
+                a.timestamp,
                 a.session_id
             FROM actions a
             JOIN projects p ON a.project_id = p.id
@@ -205,6 +248,7 @@ class ActionManager:
             'type': row['type'],
             'content': content,
             'created_at': row['created_at'],
+            'timestamp': row['timestamp'],
             'session_id': row['session_id']
         }
 
@@ -233,6 +277,10 @@ class ActionManager:
             return {"error": f"Entry #{entry_id} is already in '{target_project}'"}
 
         new_project_id = self.db.get_or_create_project(target_project)
+        from ..features.history import HistoryManager
+        prev = self._fetchone("SELECT project_id FROM actions WHERE id = ?", (entry_id,))
+        HistoryManager(self.db).record("action", entry_id, "move", {"project_id": prev["project_id"],
+                                                                    "project": old_project})
         self._execute("UPDATE actions SET project_id = ? WHERE id = ?", (new_project_id, entry_id))
         self.db.commit()
 
@@ -268,6 +316,9 @@ class ActionManager:
         entry = cursor.fetchone()
         if not entry:
             return False
+
+        # fails closed: no recorded previous state, no deletion
+        self._record_deletion(entry_id)
 
         if self.duplicate_detector:
             cursor.execute(

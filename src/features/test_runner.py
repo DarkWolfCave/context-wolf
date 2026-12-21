@@ -29,6 +29,22 @@ from src.core.helpers import InputValidator, format_timestamp
 from src.domain.actions import ActionManager
 
 
+_DB_CREDENTIAL_VARS = ("POSTGRES_" + "PASSWORD", "PG" + "PASSWORD")
+
+
+class TestApprovalRequired(ValueError):
+    """The test command has no valid approval from this machine."""
+
+    def __init__(self, test_case_id: int, command: str, working_directory: Optional[str],
+                 reason: str = "not approved on this machine (new, changed outside cm, or created elsewhere)"):
+        self.test_case_id = test_case_id
+        self.command = command
+        self.working_directory = working_directory
+        super().__init__(
+            f"Test case {test_case_id} {reason} - not run. Review and approve it: cm test approve {test_case_id}"
+        )
+
+
 class TestSecurityValidator:
     """
     Security validator for test commands and inputs.
@@ -205,11 +221,32 @@ class TestRunner:
         self.validator = InputValidator()
         self.security = TestSecurityValidator()
 
+    def approval_state(self, test_case_id: int) -> Dict[str, Any]:
+        """Command, working directory and whether it carries a valid local approval."""
+        from .test_approval import is_approved
+        tc = self._load_test_case(test_case_id)
+        if not tc:
+            raise ValueError(f"Test case not found: {test_case_id}")
+        return {
+            "id": tc["id"],
+            "name": tc["name"],
+            "command": tc["command"],
+            "working_directory": tc["working_directory"],
+            "active": tc["active"],
+            "approved": is_approved(tc["command"], tc["working_directory"], tc.get("approval_mac"), tc["id"]),
+        }
+
+    def approve_values(self, state: Dict[str, Any]) -> None:
+        """Approve the values the user was shown (not whatever the DB holds now)."""
+        from .test_approval import approve_values
+        approve_values(self.db, state["id"], state["command"], state["working_directory"])
+
     def execute_test_case(
         self,
         test_case_id: int,
         environment: Dict[str, str] = None,
-        save_full_output: bool = True
+        save_full_output: bool = True,
+        expected: Optional[Dict[str, Any]] = None,
     ) -> TestExecutionResult:
         """
         Execute a single test case.
@@ -232,6 +269,19 @@ class TestRunner:
 
         if not test_case['active']:
             raise ValueError(f"Test case is inactive: {test_case_id}")
+
+        # 1b. Only commands with a valid approval from this machine run (HMAC
+        #     with a key outside the database). The runner never approves.
+        from .test_approval import is_approved
+        if expected is not None and (
+                test_case['command'] != expected.get('command')
+                or (test_case['working_directory'] or None) != (expected.get('working_directory') or None)):
+            raise TestApprovalRequired(test_case_id, test_case['command'], test_case['working_directory'],
+                                       reason="changed after it was shown")
+        if not is_approved(test_case['command'], test_case['working_directory'],
+                           test_case.get('approval_mac'), test_case_id):
+            raise TestApprovalRequired(test_case_id, test_case['command'],
+                                       test_case['working_directory'])
 
         # 2. Security validation
         command = self.security.sanitize_command(test_case['command'])
@@ -301,6 +351,9 @@ class TestRunner:
             # Prepare environment
             import os
             env = os.environ.copy()
+            # never hand ContextWolf's own database credentials to test commands
+            for var in _DB_CREDENTIAL_VARS:
+                env.pop(var, None)
             if environment:
                 env.update(environment)
 
@@ -498,7 +551,8 @@ class TestRunner:
             return None
 
         try:
-            decompressed = zlib.decompress(row['full_output_compressed'])
+            from ..core.helpers import bounded_decompress
+            decompressed = bounded_decompress(row['full_output_compressed'])
             return json.loads(decompressed.decode('utf-8'))
         except Exception as e:
             print(f"Error decompressing output: {e}")

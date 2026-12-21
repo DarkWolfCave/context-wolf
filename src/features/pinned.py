@@ -13,6 +13,7 @@ Architecture: Features Layer (depends on Core)
 
 from typing import Dict, List, Optional
 from ..core.database import Database
+from ..core.helpers import one_line
 
 
 class PinnedManager:
@@ -183,7 +184,7 @@ class PinnedManager:
                 title = item.get("label") or detail.get("title") or f"#{item['item_id']}"
                 scopes = item.get("scopes") or []
                 scope_str = f"[{', '.join(scopes)}]" if scopes else "[global]"
-                lines.append(f"- `{cmd}({item['item_id']})` - {title} {scope_str}")
+                lines.append(f"- `{cmd}({item['item_id']})` - {one_line(title, 150)} {one_line(scope_str)}")
             lines.append("")
 
         return "\n".join(lines).rstrip() + "\n"

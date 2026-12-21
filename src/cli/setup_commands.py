@@ -3,11 +3,15 @@ Setup commands that run WITHOUT a database connection.
 Used for initial setup (cm init) and diagnostics (cm doctor).
 """
 
+import getpass
 import os
 import sys
 import shutil
 import subprocess
 from pathlib import Path
+
+# Values shipped in .env.example files - never accepted as a real password.
+PLACEHOLDER_PASSWORDS = {"change_me_please", "changeme", "change_me", "password", ""}
 
 
 def cmd_init(args):
@@ -91,16 +95,22 @@ def _init_docker(config_path):
             sys.exit(1)
         print()
         print("📄 Creating .env from template...")
-        password = input("  Set POSTGRES_PASSWORD: ").strip()
+        password = getpass.getpass("  Set POSTGRES_PASSWORD (input hidden): ").strip()
         if not password:
             print("❌ Password cannot be empty.")
+            sys.exit(1)
+        if password.lower() in PLACEHOLDER_PASSWORDS:
+            print("❌ Choose a real password, not the placeholder.")
             sys.exit(1)
         env_content = env_example.read_text().replace(
             'POSTGRES_PASSWORD=change_me_please',
             f'POSTGRES_PASSWORD={password}'
         )
-        env_file.write_text(env_content)
-        os.chmod(env_file, 0o600)
+        try:
+            _write_private(env_file, env_content)
+        except OSError as exc:
+            print(f"❌ {env_file} not written: {exc}")
+            sys.exit(1)
         print(f"✅ Wrote {env_file}")
 
     # Parse .env for CLI config (so cm and docker use identical credentials)
@@ -112,6 +122,10 @@ def _init_docker(config_path):
 
     if not password:
         print("❌ POSTGRES_PASSWORD is empty in .env")
+        sys.exit(1)
+    if password.lower() in PLACEHOLDER_PASSWORDS:
+        print(f"❌ POSTGRES_PASSWORD in {env_file} is still the placeholder from .env.example.")
+        print("   Set a real password there first (and recreate the container if it already ran).")
         sys.exit(1)
 
     print()
@@ -150,7 +164,7 @@ def _init_external(config_path):
     port = input("  Port [5432]: ").strip() or '5432'
     database = input("  Database [context_manager]: ").strip() or 'context_manager'
     user = input("  User [cm_user]: ").strip() or 'cm_user'
-    password = input("  Password: ").strip()
+    password = getpass.getpass("  Password (input hidden): ").strip()
 
     _write_config(config_path, host=host, port=int(port),
                   database=database, user=user, password=password)
@@ -169,9 +183,33 @@ def _write_config(config_path, host, port, database, user, password):
     user: {user}
     password: {password}
 """
-    config_path.write_text(content)
-    os.chmod(config_path, 0o600)  # Restrict permissions (contains password)
+    try:
+        _write_private(config_path, content)
+    except OSError as exc:
+        print(f"❌ {config_path} not written: {exc}")
+        sys.exit(1)
     print(f"✅ Config written: {config_path} (mode 600)")
+
+
+def _write_private(path, content):
+    """Write a file that contains credentials: mode 0600 from the first byte,
+    never through a symlink, and atomically (temp file + rename), so an
+    interrupted write cannot leave a half-written config behind."""
+    path = Path(path)
+    if path.is_symlink():
+        raise OSError(f"{path} is a symlink - refusing to write credentials through it")
+    tmp = path.with_name(f".{path.name}.cw-{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def _check_embedding_worker_health():
@@ -250,7 +288,8 @@ def _check_embedding_worker_health():
         if row and row['fails'] > 0:
             print(f"❌ Embedding worker: {row['fails']} failure(s) in the last 24h")
             if row.get('last_err'):
-                print(f"   Latest error: {row['last_err'][:100]}")
+                from src.core.helpers import visible
+                print(f"   Latest error: {visible(row['last_err'][:100])}")
     except Exception:
         pass
 
@@ -370,7 +409,7 @@ def cmd_setup_mcp(args):
         "command": "uv",
         "args": [
             "--directory", str(project_dir),
-            "run", "cm-mcp"
+            "run", "--locked", "cm-mcp"
         ]
     }
 
@@ -385,13 +424,22 @@ def cmd_setup_mcp(args):
     old = data['mcpServers'].get('context-manager')
     data['mcpServers']['context-manager'] = mcp_entry
 
-    claude_json.write_text(json.dumps(data, indent=2) + '\n')
+    # one backup of the previous file, then an atomic replace: an interrupted
+    # write must not destroy the Claude Code configuration
+    try:
+        if claude_json.exists():
+            _write_private(claude_json.with_name('.claude.json.cm-backup'), claude_json.read_text())
+        _write_private(claude_json, json.dumps(data, indent=2) + '\n')
+    except OSError as exc:
+        print(f"❌ ~/.claude.json not changed: {exc}")
+        print("   Add the entry by hand (see README, 'MCP configuration').")
+        return False
 
     if old:
         print("✅ MCP config updated in ~/.claude.json")
     else:
         print("✅ MCP config added to ~/.claude.json")
 
-    print(f"   Server: uv --directory {project_dir} run cm-mcp")
+    print(f"   Server: uv --directory {project_dir} run --locked cm-mcp")
     print()
     print("Restart Claude Code to apply changes.")

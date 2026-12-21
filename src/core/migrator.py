@@ -14,6 +14,13 @@ logger = logging.getLogger(__name__)
 
 MIGRATIONS_DIR = Path(__file__).parent.parent.parent / "migrations"
 
+# Arbitrary constant key for pg_advisory_lock (serializes concurrent migrators)
+MIGRATION_LOCK_KEY = 7_316_402_119
+
+
+class MigrationBusy(RuntimeError):
+    """Another client holds the migration lock (only raised with wait=False)."""
+
 
 def ensure_migration_table(backend) -> None:
     """Create schema_migrations table if it doesn't exist."""
@@ -60,16 +67,51 @@ def is_existing_database(backend) -> bool:
         return False
 
 
-def run_migrations(backend) -> int:
+def run_migrations(backend, wait: bool = True) -> int:
     """
     Run all pending migrations.
 
     For existing databases (pre-V5), marks migration 001 as applied
     since those tables already exist.
 
+    Several clients (MCP servers of parallel sessions, the commit hook's CLI
+    call) may connect at the same moment right after an update. Everything
+    below runs under one session-level advisory lock, so exactly one client
+    creates the bookkeeping table and applies each migration; the others
+    wait briefly and then find the schema up to date.
+
+    With ``wait=False`` (the commit hook) nothing may take long: the session
+    gets a lock and statement timeout first, the lock is only tried, and
+    pending migrations are NOT applied - MigrationBusy is raised instead, so
+    the hook queues the commit and a regular ``cm`` / MCP start migrates.
+
     Returns:
         Number of migrations applied
     """
+    if wait:
+        backend.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_KEY,))
+    else:
+        backend.execute("SET lock_timeout = '3s'")
+        backend.execute("SET statement_timeout = '15s'")
+        row = backend.fetchone("SELECT pg_try_advisory_lock(%s) AS ok", (MIGRATION_LOCK_KEY,))
+        if not row or not row["ok"]:
+            raise MigrationBusy("another client is migrating the database right now")
+    try:
+        return _run_migrations_locked(backend, apply=wait)
+    finally:
+        backend.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_KEY,))
+
+
+def _run_migrations_locked(backend, apply: bool = True) -> int:
+    if not apply:
+        # check only: never create or change schema from the commit hook
+        try:
+            pending = get_pending_migrations(backend)
+        except Exception as exc:
+            raise MigrationBusy(f"schema state unknown: {exc}") from exc
+        if pending:
+            raise MigrationBusy(f"{len(pending)} schema update(s) pending - run cm once")
+        return 0
     ensure_migration_table(backend)
 
     # If this is an existing database but has no migration records,
@@ -98,7 +140,7 @@ def run_migrations(backend) -> int:
         _execute_migration_sql(backend, sql)
 
         backend.execute(
-            "INSERT INTO schema_migrations (version) VALUES (%s)",
+            "INSERT INTO schema_migrations (version) VALUES (%s) ON CONFLICT DO NOTHING",
             (version,)
         )
         applied_count += 1

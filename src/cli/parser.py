@@ -43,6 +43,12 @@ Examples:
         action='version',
         version=f'%(prog)s {__version__}'
     )
+    # Taken out of sys.argv before parsing (src/__main__.py), so it works in
+    # any position ("cm show 12 --raw"); listed here for --help only.
+    parser.add_argument(
+        '--raw', action='store_true',
+        help='show stored credentials in clear text (default: masked, like the MCP tools)'
+    )
 
     subparsers = parser.add_subparsers(dest='command', help='Commands')
 
@@ -78,6 +84,32 @@ def _add_save_command(subparsers):
     save_parser.add_argument('--type', '-t', help='Type: code, decision, fix, command')
     save_parser.add_argument('--project', '-p', help='Project name')
     save_parser.add_argument('--metadata', '-m', help='JSON metadata (for git commits etc)')
+    save_parser.add_argument('--supersedes', help='comma-separated IDs of older entries this entry replaces')
+    save_parser.add_argument('--closes', action='append', default=None,
+                             help='Now item / TODO this entry completes: now:<id> or todo:<id> '
+                                  '(repeatable or comma-separated; "none" = nothing completed)')
+    save_parser.add_argument('--now-update', action='append', default=None, metavar='ID=TITLE',
+                             help='rename a Now item that stays open, e.g. --now-update 21="only review left"')
+
+    supersede = subparsers.add_parser('supersede', help='mark older entries as superseded by a newer one')
+    supersede.add_argument('old_ids', nargs='+', type=int, help='IDs of the outdated entries')
+    supersede.add_argument('--by', dest='new_id', type=int, required=True, help='ID of the replacing entry')
+    supersede.add_argument('--undo', action='store_true', help='remove the supersedes link(s) instead')
+
+    history = subparsers.add_parser('history', help='list recorded deletions and overwrites (undo with cm restore)')
+    history.add_argument('--kind', choices=['note', 'now_title', 'now_item', 'action', 'infra_host',
+                                             'infra_service', 'supersede', 'snippet'], help='only this kind')
+    history.add_argument('--purge', metavar='ID|all', help='delete one recorded state (ID) or all of them')
+    history.add_argument('--limit', '-l', type=int, default=30, help='max rows (default 30)')
+
+    restore = subparsers.add_parser('restore', help='restore a state recorded in cm history')
+    restore.add_argument('history_id', type=int, help='ID from cm history')
+
+    subparsers.add_parser('refs-sync', help='build/refresh the reference index used for freshness hints (runs automatically in small steps; this does it at once)')
+
+    settings = subparsers.add_parser('settings', help='show or change ContextWolf settings stored in the database')
+    settings.add_argument('key', nargs='?', choices=['close_check'], help='setting to change')
+    settings.add_argument('value', nargs='?', help='new value (close_check: off | warn | enforce)')
 
 
 
@@ -118,6 +150,8 @@ def _add_search_command(subparsers):
     search_parser.add_argument('--date', help='single date (YYYY-MM-DD)')
     search_parser.add_argument('--project', '-p', help='search in this project only')
     search_parser.add_argument('--all', '-a', action='store_true', help='search across all projects')
+    search_parser.add_argument('--order', choices=['relevance', 'recent'], default='relevance',
+                               help="'relevance' (default) or 'recent' (newest first)")
 
 
 def _add_smart_search_command(subparsers):
@@ -205,7 +239,26 @@ def _add_git_commands(subparsers):
     """Git integration commands"""
     git_init = subparsers.add_parser('git-init', help='install git hook')
     git_init.add_argument('--force', action='store_true', help='overwrite existing hook')
-    git_init.add_argument('--global', dest='global_template', action='store_true', help='global for all repos')
+    git_init.add_argument('--global', dest='global_template', action='store_true',
+                          help='install into the git template directory used for new clones (init.templatedir)')
+
+    hooks = subparsers.add_parser('hooks', help='check or update the ContextWolf commit hook in many repositories')
+    hooks.add_argument('paths', nargs='*', help='repositories or parent folders to scan (default: current directory)')
+    hooks.add_argument('--depth', type=int, default=1, help='folder depth to search for repositories (default: 1)')
+    hooks.add_argument('--apply', action='store_true', help='update outdated ContextWolf hooks (default: report only)')
+
+    hook_commit = subparsers.add_parser('hook-commit', help=argparse.SUPPRESS)
+    hook_commit.add_argument('--repo-dir', default='.', help=argparse.SUPPRESS)
+
+    hook_flush = subparsers.add_parser('hook-flush', help='save commits queued while the database was unreachable')
+    hook_flush.add_argument('--quiet', action='store_true', help='no output when the queue is empty')
+
+    merge = subparsers.add_parser('project-merge', help='move all entries of projects into another project')
+    merge.add_argument('sources', nargs='*', help='source project names')
+    merge.add_argument('--into', dest='target', help='target project name')
+    merge.add_argument('--worktrees', action='store_true',
+                       help='suggest/merge projects named <project>-wt-<x> (git worktree folders) into <project>')
+    merge.add_argument('--apply', action='store_true', help='perform the move (default: dry run)')
 
     subparsers.add_parser('git-info', help='show git repository information')
 
@@ -364,7 +417,7 @@ def _add_test_commands(subparsers):
     case_add = test_subparsers.add_parser('case-add', help='add test case')
     case_add.add_argument('suite_id', type=int, help='test suite ID')
     case_add.add_argument('name', help='test case name')
-    case_add.add_argument('command', help='command to execute')
+    case_add.add_argument('test_command_line', metavar='command', help='command to execute')
     case_add.add_argument('--desc', help='description')
     case_add.add_argument('--cwd', help='Working directory')
     case_add.add_argument('--timeout', type=int, default=300, help='Timeout in seconds (default: 300)')
@@ -383,7 +436,7 @@ def _add_test_commands(subparsers):
     case_update = test_subparsers.add_parser('case-update', help='update test case')
     case_update.add_argument('test_case_id', type=int, help='test case ID')
     case_update.add_argument('--name', help='new name')
-    case_update.add_argument('--command', help='new command')
+    case_update.add_argument('--command', dest='test_command_line', help='new command')
     case_update.add_argument('--desc', help='new description')
     case_update.add_argument('--cwd', help='new working directory')
     case_update.add_argument('--timeout', type=int, help='new timeout in seconds')
@@ -398,6 +451,8 @@ def _add_test_commands(subparsers):
     test_exec.add_argument('--save-output', action='store_true', default=True,
                           help='store full output (default: True)')
     test_exec.add_argument('--env', nargs='*', help='Environment variables (KEY=VALUE)')
+    test_exec.add_argument('--yes', '-y', action='store_true',
+                           help='skip the confirmation for commands approved on this machine')
 
     # test run-suite
     run_suite = test_subparsers.add_parser('run-suite', help='run all tests in a suite')
@@ -405,6 +460,13 @@ def _add_test_commands(subparsers):
     run_suite.add_argument('--priority', help='only tests with this priority')
     run_suite.add_argument('--stop-on-fail', action='store_true',
                           help='stop on first failure')
+    run_suite.add_argument('--yes', '-y', action='store_true',
+                           help='skip the confirmation for commands approved on this machine')
+
+    # test approve
+    test_approve = test_subparsers.add_parser(
+        'approve', help='review a test command and approve it for this machine')
+    test_approve.add_argument('test_case_id', type=int, help='test case ID')
 
     # test history
     test_history = test_subparsers.add_parser('history', help='show execution history')
@@ -556,6 +618,7 @@ def _add_now_commands(subparsers):
         'todo', 'action', 'note', 'snippet', 'ai_instruction', 'host', 'service'
     ], help='reference an existing CM entity by type')
     n_add.add_argument('--link-id', type=int, help='ID of the linked entity (required with --link-type)')
+    n_add.add_argument('--status-ref', help='status document to keep in sync (path, URL, ...)')
 
     # now list
     n_list = now_sub.add_parser('list', help='list Now items')
@@ -580,7 +643,8 @@ def _add_now_commands(subparsers):
     # now edit
     n_edit = now_sub.add_parser('edit', help='rename a Now item in place')
     n_edit.add_argument('id', type=int, help='Now item ID')
-    n_edit.add_argument('title', help='new title (max 200 chars)')
+    n_edit.add_argument('title', nargs='?', help='new title (max 200 chars)')
+    n_edit.add_argument('--status-ref', help='set the status document ("" clears it)')
 
     # now done
     n_done = now_sub.add_parser('done', help='mark a Now item as done')

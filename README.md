@@ -13,7 +13,7 @@ Stores decisions, code snippets, infrastructure details, and TODOs - so your AI 
 ## What it does
 
 - **Cross-Project Search** - Full-text search + semantic vector search across all projects
-- **MCP Integration** - 48 tools available directly in Claude Code sessions
+- **MCP Integration** - 50 tools available directly in Claude Code sessions
 - **Notes** - Long-form reference documents with tags and full-text search
 - **Snippets** - Code snippet library with tags and type detection
 - **Infrastructure Tracking** - Structured SSH host & service management
@@ -157,6 +157,7 @@ bash setup.sh --install-only        # rebuilds the cm / cm-mcp / cm-embed tool
 - **CLI (`cm`):** the new commands are available immediately - check with `cm --version`.
 - **MCP server:** restart Claude Code (or run `/mcp` and reconnect the `context-manager` server) so it loads the new code.
 - **Database schema:** any new SQL migrations are applied automatically on the next `cm` call or MCP server start - no manual step needed.
+- **Commit hook:** after an update that changes the hook, refresh it in your repositories with `cm hooks ~/path/to/repos --apply` (reports first without `--apply`).
 
 If you only need the MCP tools updated (not the CLI), a Claude Code restart after `git pull` is enough, because the MCP server is launched directly from the repo via `uv run`. The CLI is the part that stays frozen until you reinstall it.
 
@@ -170,7 +171,8 @@ ssh user@your-server
 git clone https://github.com/DarkWolfCave/context-wolf.git
 cd context-wolf
 cp .env.example .env
-# Edit .env, set POSTGRES_PASSWORD
+# Edit .env: set POSTGRES_PASSWORD (a real one) and POSTGRES_BIND=0.0.0.0
+# (the template binds to 127.0.0.1 = reachable only from the server itself)
 docker compose up -d
 
 # 2. On your local machine: install CLI, choose "External server"
@@ -182,7 +184,7 @@ cm init
 cm setup-mcp
 ```
 
-> **Security note:** The compose file exposes PostgreSQL on port 5432 on all network interfaces of the server. For untrusted networks, restrict access with a firewall, bind to a specific IP (edit the `ports:` line: `"192.168.1.37:5432:5432"`), or tunnel through Tailscale/WireGuard. PostgreSQL is password-protected but raw port exposure is still a surface area.
+> **Security note:** `POSTGRES_BIND` in `.env` decides who can reach the database. New installs use `127.0.0.1` (this machine only). For a separate database server set it to `0.0.0.0` or to the server's LAN address (e.g. `192.0.2.10`), restrict access with a firewall, or tunnel through Tailscale/WireGuard. PostgreSQL is password-protected but an exposed port is still a surface area. Installations created before this setting existed keep publishing on all interfaces until you set it.
 
 ## Usage
 
@@ -195,6 +197,7 @@ cm save "Implemented JWT auth with refresh tokens"
 # Search
 cm search "authentication"           # Current project
 cm search "auth" --all               # All projects
+cm search "backup" --order recent    # Newest first (for "what is the current state?")
 cm smart-search "XSS prevention"     # Universal search (instructions + snippets + actions)
 
 # Session & stats
@@ -229,9 +232,34 @@ cm pinned --json                     # JSON output
 
 > **Note:** Pinning items is done in the optional [context-wolf-ui](https://github.com/DarkWolfCave/context-wolf-ui) GUI. The CLI can only list what you've pinned there. Without the GUI installed, `cm pinned` returns an empty list (no error).
 
+### Keeping state fresh
+
+Context entries are a log: a later entry often updates or closes what an earlier one said. ContextWolf makes sure a reader - usually your AI assistant - does not take the earlier entry for the current state:
+
+- **Search and show point at newer entries.** When a newer entry shares a distinctive identifier with a hit (a commit hash, `now #12`, `TODO #34`, an issue number, a code like `R7` or `TICKET-3311`), the hit carries a `⚠ newer on same topic: #...` line. What counts as distinctive is learned from your own data - no naming convention required.
+- **Mentioned items show their live status** (`status now: now #12: done ...`), so "waiting for approval" next to an item that is done by now is obvious.
+- **Superseded entries are marked.** `context_save(..., supersedes=[old_id])`, `context_supersede` or `cm supersede` link a replacement explicitly.
+- **Saving closes what it completes.** `context_save(..., closes=["now:12"], now_updates={"13": "only review left"})` (CLI: `--closes now:12 --now-update 13="only review left"`) updates the Now list / TODOs in the same call. Status documents attached to a Now item (`--status-ref`) are named as "keep in sync" when it changes.
+- **Now items and notes show newer activity** (`cm now list`: `↳ newer entry #...`; `note_show`: entries that cite the note after its last update).
+
+**Close check.** When an entry of type feature/fix/decision/test/command/refactor mentions open Now items or TODOs without closing or updating them:
+
+| `close_check` | Behaviour |
+|---------------|-----------|
+| `warn` (default) | The entry is saved; the response lists the open items and how to close them. |
+| `enforce` | The entry is **not** saved until the caller decides: `closes=[...]`, `now_updates={...}` or `closes=["none"]` (nothing completed). The response contains a ready-to-use retry example. |
+| `off` | No check. |
+
+```bash
+cm settings                          # show the current mode
+cm settings close_check enforce      # opt in (stored in the database, applies to all clients)
+```
+
+The mode is intentionally not changeable through MCP, so an assistant cannot switch the check off by itself.
+
 ### MCP Server (Claude Code)
 
-Automatically configured by `bash setup.sh` or `cm setup-mcp`. Exposes 48 tools: `context_save`, `context_search`, `todo_add`, `infra_list_hosts`, `infra_add_host`, `note_save`, `now_add`, `now_list`, and more.
+Automatically configured by `bash setup.sh` or `cm setup-mcp`. Exposes 50 tools: `context_save`, `context_search`, `todo_add`, `infra_list_hosts`, `infra_add_host`, `note_save`, `now_add`, `now_list`, and more.
 
 See [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) for the full list.
 
@@ -245,7 +273,7 @@ Add to `~/.claude.json`:
   "mcpServers": {
     "context-manager": {
       "command": "uv",
-      "args": ["--directory", "/path/to/context-wolf", "run", "cm-mcp"]
+      "args": ["--directory", "/path/to/context-wolf", "run", "--locked", "cm-mcp"]
     }
   }
 }
@@ -281,7 +309,7 @@ src/
 ├── features/    # Modules (snippets, TODOs, notes, infra, AI instructions)
 └── cli/         # Argument parser + command handlers + setup wizard
 
-mcp_server/      # MCP integration (stdio, 48 tools)
+mcp_server/      # MCP integration (stdio, 50 tools)
 embedding_worker/ # ONNX-based vector embeddings (all-MiniLM-L6-v2)
 ```
 
@@ -299,7 +327,7 @@ Dependencies flow inward only.
 ## Documentation
 
 - [docs/USER_GUIDE.md](docs/USER_GUIDE.md) - Getting started guide
-- [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) - MCP tools reference (48 tools)
+- [docs/MCP_TOOLS.md](docs/MCP_TOOLS.md) - MCP tools reference (50 tools)
 - [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) - Complete CLI command reference
 - [CHANGELOG.md](CHANGELOG.md) - Version history
 

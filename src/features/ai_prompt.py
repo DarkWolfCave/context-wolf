@@ -12,6 +12,8 @@ from typing import Optional, Dict, List, Set
 import re
 
 from ..core.sql_utils import format_timestamp_sql
+from ..core.helpers import one_line
+from ..core.framing import mask_secrets, masked_line
 
 
 class AIPromptManager:
@@ -196,10 +198,10 @@ Actions Analyzed: {work_context.get('action_count', 0)} (last {hours}h)
 """
 
         header += f"""Time: {current_time.strftime('%Y-%m-%d %H:%M')}
-Project: {project}
+Project: {one_line(project, 200)}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-Working on {project} in {Path.cwd()}
+Working on {one_line(project, 200)} in {one_line(str(Path.cwd()), 300)}
 """
 
         # Replace placeholder with actual header
@@ -231,7 +233,8 @@ Working on {project} in {Path.cwd()}
         if row:
             return {
                 'time': row['time'].split(' ')[0],
-                'summary': row['summary'][:200] + '...' if len(row['summary']) > 200 else row['summary']
+                # stored data (summaries of entries): one line, credentials masked
+                'summary': one_line(mask_secrets(row['summary'] or '')[0], 200) + ' (stored data)'
             }
         return None
 
@@ -266,7 +269,7 @@ Working on {project} in {Path.cwd()}
             LIMIT 3
         """, (project,))
 
-        top_types = [f"{row['name']}({row['count']})" for row in cursor.fetchall()]
+        top_types = [f"{one_line(row['name'], 40)}({row['count']})" for row in cursor.fetchall()]
 
         if stats_row and stats_row['count'] > 0:
             return {
@@ -287,10 +290,10 @@ Working on {project} in {Path.cwd()}
                 content = result.get('snippet', result.get('summary', ''))
                 if 'TODO:' in content:
                     todo_text = content.split('TODO:')[1].split('.')[0].strip()
-                    todo_lines.append(f"{i}. {todo_text[:80]}")
+                    todo_lines.append(f"{i}. {masked_line(todo_text, 80)}")
                 elif 'TODO' in content:
                     todo_text = content.split('TODO')[1][:80].strip()
-                    todo_lines.append(f"{i}. {todo_text}")
+                    todo_lines.append(f"{i}. {masked_line(todo_text)}")
 
             return '\n'.join(todo_lines) if todo_lines else None
         return None
@@ -322,8 +325,7 @@ Working on {project} in {Path.cwd()}
             snippet_lines = []
             for s in snippets[:limit]:
                 usage = f" ({s['usage_count']}x)" if s.get('usage_count', 0) > 0 else ""
-                desc = (s.get('description') or '')[:50]
-                snippet_lines.append(f"- {s['name']}{usage}: {desc}")
+                snippet_lines.append(f"- {masked_line(s['name'], 80)}{usage}: {masked_line(s.get('description'), 50)}")
             return '\n'.join(snippet_lines)
         return None
 
@@ -350,7 +352,7 @@ Working on {project} in {Path.cwd()}
 
         entries = []
         for row in cursor.fetchall():
-            entries.append(f"- #{row['id']} [{row['type']}] {row['summary'][:60]}... ({row['time']})")
+            entries.append(f"- #{row['id']} [{one_line(row['type'])}] {one_line(mask_secrets(row['summary'] or '')[0], 60)} ({row['time']}) (stored data)")
 
         return '\n'.join(entries) if entries else None
 
@@ -402,43 +404,43 @@ Working on {project} in {Path.cwd()}
             if global_by_priority['must']:
                 output.append("### 🔴 MUST (Critical - ALWAYS follow):")
                 for inst in global_by_priority['must']:
-                    category = f"[{inst['category'].upper()}]" if inst['category'] else ""
-                    output.append(f"- {category} {inst['instruction']}")
+                    category = f"[{one_line(inst['category'], 40).upper()}]" if inst['category'] else ""
+                    output.append(f"- {category} {one_line(inst['instruction'])}")
                 output.append("")
 
             if global_by_priority['should']:
                 output.append("### 🟡 SHOULD (Important - usually follow):")
                 for inst in global_by_priority['should']:
-                    category = f"[{inst['category'].upper()}]" if inst['category'] else ""
-                    output.append(f"- {category} {inst['instruction']}")
+                    category = f"[{one_line(inst['category'], 40).upper()}]" if inst['category'] else ""
+                    output.append(f"- {category} {one_line(inst['instruction'])}")
                 output.append("")
 
             if global_by_priority['nice']:
                 output.append("### 🟢 NICE (Optional - when possible):")
                 for inst in global_by_priority['nice']:
-                    category = f"[{inst['category'].upper()}]" if inst['category'] else ""
-                    output.append(f"- {category} {inst['instruction']}")
+                    category = f"[{one_line(inst['category'], 40).upper()}]" if inst['category'] else ""
+                    output.append(f"- {category} {one_line(inst['instruction'])}")
                 output.append("")
 
         # PROJECT-SPECIFIC INSTRUCTIONS after
         if project_instructions:
-            output.append(f"## 📁 PROJECT-SPECIFIC AI INSTRUCTIONS ({project}):\n")
+            output.append(f"## 📁 PROJECT-SPECIFIC AI INSTRUCTIONS ({one_line(project, 200)}):\n")
 
             if project_by_priority['must']:
                 output.append("### 🔴 MUST (Critical - ALWAYS follow):")
                 for inst in project_by_priority['must']:
-                    category = f"[{inst['category'].upper()}]" if inst['category'] else ""
-                    output.append(f"- {category} {inst['instruction']}")
+                    category = f"[{one_line(inst['category'], 40).upper()}]" if inst['category'] else ""
+                    output.append(f"- {category} {one_line(inst['instruction'])}")
                     if inst.get('rationale'):
-                        output.append(f"  → Reason: {inst['rationale']}")
+                        output.append(f"  → Reason: {one_line(inst['rationale'])}")
                     if inst.get('examples'):
                         import json
                         try:
                             examples = json.loads(inst['examples'])
                             if examples.get('good'):
-                                output.append(f"  ✅ Good: {examples['good']}")
+                                output.append(f"  ✅ Good: {one_line(examples['good'])}")
                             if examples.get('bad'):
-                                output.append(f"  ❌ Bad: {examples['bad']}")
+                                output.append(f"  ❌ Bad: {one_line(examples['bad'])}")
                         except Exception:
                             pass
                 output.append("")
@@ -446,15 +448,15 @@ Working on {project} in {Path.cwd()}
             if project_by_priority['should']:
                 output.append("### 🟡 SHOULD (Important - usually follow):")
                 for inst in project_by_priority['should']:
-                    category = f"[{inst['category'].upper()}]" if inst['category'] else ""
-                    output.append(f"- {category} {inst['instruction']}")
+                    category = f"[{one_line(inst['category'], 40).upper()}]" if inst['category'] else ""
+                    output.append(f"- {category} {one_line(inst['instruction'])}")
                 output.append("")
 
             if project_by_priority['nice']:
                 output.append("### 🟢 NICE (Optional - when possible):")
                 for inst in project_by_priority['nice']:
-                    category = f"[{inst['category'].upper()}]" if inst['category'] else ""
-                    output.append(f"- {category} {inst['instruction']}")
+                    category = f"[{one_line(inst['category'], 40).upper()}]" if inst['category'] else ""
+                    output.append(f"- {category} {one_line(inst['instruction'])}")
                 output.append("")
 
         # Usage counter is updated automatically in ai_instructions.get()

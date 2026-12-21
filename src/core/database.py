@@ -198,12 +198,14 @@ class Database:
         db.close()
     """
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, wait_for_migrations: bool = True):
         """
         Initialize database connection.
 
         Args:
             config: Config object (optional, auto-loads if not provided)
+            wait_for_migrations: False raises MigrationBusy instead of waiting
+                while another client migrates (commit hook)
         """
         if config is None:
             from .config import Config
@@ -218,7 +220,7 @@ class Database:
         self.backend.connect()
 
         # Run pending migrations (creates schema on fresh DB, updates on existing)
-        self._run_migrations()
+        self._run_migrations(wait=wait_for_migrations)
 
         # Caches for performance
         self._project_cache: Dict[str, int] = {}
@@ -238,10 +240,10 @@ class Database:
         """
         return SmartConnection(self.backend.conn, backend=self.backend)
 
-    def _run_migrations(self) -> None:
+    def _run_migrations(self, wait: bool = True) -> None:
         """Run pending database migrations."""
         from .migrator import run_migrations
-        count = run_migrations(self.backend)
+        count = run_migrations(self.backend, wait=wait)
         if count > 0:
             logger.info(f"✅ {count} migration(s) applied")
 
@@ -257,7 +259,12 @@ class Database:
 
         Security: Uses parameterized queries
         """
-        if not project_name or not project_name.strip():
+        # Project names are shown in many tool outputs: one line, no control
+        # characters, bounded length (a name with a line break could pose as
+        # a tool line such as "⚠ SUPERSEDED ...").
+        from .helpers import one_line
+        project_name = one_line(project_name, 200)
+        if not project_name:
             project_name = "default"
 
         # Check cache

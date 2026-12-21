@@ -160,6 +160,56 @@ cm now add "Fix DSGVO footer link" --bucket today --project myapp
 cm now add "Polish settings dialog" --link-type todo --link-id 42
 ```
 
+### Searching
+
+`cm search` and the MCP tool `context_search` match entries containing any of your words and rank them by **how many** of the words an entry contains, then by text score. Every hit shows date, type and project.
+
+- `--order recent` (MCP: `order="recent"`) favours new entries: age counts against matched words (one word per 90 days), so yesterday's entry matching three of four words comes before a ten-month-old one matching all four. Use it for "what is the current state of X?".
+- Below the hits, up to three **notes** that share the query's distinctive words are listed (German and English word stems; words found in many notes are ignored).
+- Explicit operators (`OR`, `AND`, `NOT`, quotes) keep their exact meaning.
+
+### Keeping state fresh
+
+Context entries are a log - a later entry often updates or closes what an earlier one said. ContextWolf points readers (you or the AI assistant) at the newer state:
+
+- **⚠ newer on same topic** under a hit: a newer entry shares a distinctive identifier with it - a commit hash, a version number (`2025.12.4`), an issue number, a `now #`/`TODO #` reference or a rare code. Rarity is measured against your own data.
+- **⚠ SUPERSEDED by #N**: an entry was explicitly replaced (`context_save(..., supersedes=[old_id])`, `cm supersede <old> --by <new>`).
+- **status now:** live status of Now items and TODOs an entry mentions.
+- **Notes:** `note_show` / `note_grep` flag lines whose version, hash or rare code is mentioned by a newer entry (`⚠ line 17: newer entry #…`), and entries that cite the note after its last update.
+- **Now list:** `cm now list` prints `↳ newer entry #…` under items whose title may be outdated.
+
+When saving, keep the living state in sync in the same call:
+
+```bash
+cm save "Backup restore tested" -t test --closes now:21          # closes Now item 21
+cm save "Step 1 done" -t feature --now-update 21="steps 2-3 left"  # renames it instead
+cm save "Corrected figures" -t doc --supersedes 1234              # marks entry 1234 as replaced
+```
+
+(MCP: `context_save(..., closes=["now:21"], now_updates={"21": "..."}, supersedes=[1234])`.)
+
+**Close check.** If a `feature`/`fix`/`decision`/`test`/`command`/`refactor` entry mentions an open Now item or TODO without closing or updating it, the setting `close_check` decides:
+
+| Mode | Effect |
+|---|---|
+| `warn` (default) | saved; the response lists the open items |
+| `enforce` | not saved until the caller passes `closes`, `now_updates` or `closes=["none"]` |
+| `off` | no check |
+
+```bash
+cm settings                       # show
+cm settings close_check enforce   # change (stored in the database, not changeable via MCP)
+```
+
+`cm stats` shows what the check and the hints did in the last 30 days.
+
+### Undo and safety rails
+
+- **Undo:** deleting entries, notes, Now items, hosts or services and overwriting notes, Now titles or snippets keeps the previous state for 90 days. `cm history` lists it (label and size only), `cm restore <id>` brings it back, `cm history --purge <id>|all` deletes recorded states for good. Clients that honour MCP's `destructiveHint` ask before such tools run.
+- **Stored text is data:** tools return stored content inside `<<<STORED CONTENT ...>>>` markers and print one-line fields without line breaks, so text saved from mails or web pages cannot pose as tool output or instructions. Obvious credentials are masked, in the MCP tools and in everything `cm` prints (`--raw` shows them in clear text).
+- **Test commands:** `cm test exec` / `run-suite` show the commands and ask before running them. Commands changed outside `cm` are flagged and must be approved again (`cm test approve <id>`). An approval covers one test case with its exact command and working directory.
+- **Commit hook:** written only to the repository's own hooks folder. Repositories whose `core.hooksPath` points to another folder are left alone (`cm hooks` shows them as `foreign-hookspath`).
+
 ### Pinned Items (GUI feature, CLI read-only)
 
 The optional GUI [context-wolf-ui](https://github.com/DarkWolfCave/context-wolf-ui) lets you pin specific notes, snippets, actions, or AI instructions for quick session startup. From the CLI you can read the curated list with `cm pinned` (with optional `--project` filter and `--json` output). If the GUI is not installed, `cm pinned` silently returns an empty list - no errors.
@@ -191,10 +241,23 @@ ContextWolf can automatically track your commits via a post-commit hook. This is
 
 ```bash
 cm git-init              # Install hook in current repo
-cm git-init --global     # Install as git template (all future repos)
+cm git-init --global     # Install into the git template dir (init.templatedir) for new clones
 ```
 
-After installation, every `git commit` in that repo automatically saves the commit message, changed files, and branch info to ContextWolf. To update hooks across all your repos at once, use `python3 local/update_hooks.py` from the context-wolf directory.
+After installation, every `git commit` in that repo automatically saves the commit message, changed files, and branch info to ContextWolf:
+
+- Commits made in a **git worktree** are recorded under the main repository's name, not the worktree folder.
+- The hook never blocks a commit. If the database or `cm` is unavailable, the commit is **queued** and a one-line notice is printed; `cm hook-flush` records the queue (it is also flushed automatically on the next successful commit).
+
+Check or update the hook in many repositories at once:
+
+```bash
+cm hooks ~/code                  # report: current / outdated / missing / foreign
+cm hooks ~/code --apply          # install or update (other post-commit hooks are left alone)
+cm hooks ~/code --depth 2        # look one folder level deeper
+```
+
+Commits recorded under worktree folder names by older hook versions can be moved into their main project: `cm project-merge --worktrees` (dry run), then `--apply`.
 
 ---
 
@@ -206,20 +269,23 @@ After running `cm setup-mcp`, ContextWolf registers itself in `~/.claude.json` a
 
 1. You start a new Claude Code session
 2. Claude Code launches the ContextWolf MCP server in the background
-3. Claude sees 44 tools (e.g., `context_save`, `context_search`, `todo_add`, `now_add`)
+3. Claude sees 50 tools (e.g., `context_save`, `context_search`, `todo_add`, `now_add`)
 4. Claude uses these tools when relevant - saving decisions, searching for prior context, managing TODOs
 
 ### Available MCP Tools (overview)
 
 | Category | Tools |
 |---|---|
-| Context | `context_save`, `context_search`, `context_show`, `context_move` |
-| Notes | `note_save`, `note_search`, `note_show`, `note_edit`, `note_delete` |
+| Context | `context_save`, `context_search`, `context_show`, `context_move`, `context_delete`, `context_supersede`, `context_unsupersede` |
+| Notes | `note_save`, `note_search`, `note_show`, `note_grep`, `note_edit`, `note_edit_string`, `note_delete` |
 | TODOs | `todo_add`, `todo_list`, `todo_start`, `todo_done`, `todo_show`, `todo_reopen`, `todo_cancel` |
 | Now | `now_add`, `now_list`, `now_show`, `now_move`, `now_edit`, `now_done`, `now_remove`, `now_reorder`, `now_settings_get`, `now_settings_set` |
 | Infrastructure | `infra_list_hosts`, `infra_show_host`, `infra_list_services`, `infra_search`, `infra_add_host`, `infra_add_service`, `infra_edit_host`, `infra_delete_host`, `infra_edit_service`, `infra_delete_service` |
 | Snippets | `snippet_search`, `snippet_show`, `snippet_add`, `snippet_list` |
 | Meta | `session`, `stats`, `projects`, `ai_prompt`, `article_research` |
+| Pinned (only with the GUI) | `pinned_list` |
+
+`snippet_add` / `snippet_show` only read ordinary text files: private keys, `.env` files, credential and token data files, hidden folders outside a git repository (`~/.ssh`, `~/.aws`, ...), macOS `~/Library`, binary files and files over 1 MB are refused.
 
 For full tool documentation with parameters, see [MCP_TOOLS.md](MCP_TOOLS.md).
 
@@ -250,7 +316,7 @@ Adding instructions to your project's `CLAUDE.md` (e.g., "Always use context_sea
 | System health check | CLI (`cm doctor`) |
 | Setup and configuration | CLI (`cm init`, `cm setup-mcp`) |
 
-The CLI offers 60+ commands - more than the 44 MCP tools. Some operations (like `cm doctor`, `cm init`, or `cm vacuum`) are CLI-only.
+The CLI offers 60+ commands - more than the 50 MCP tools. Some operations (like `cm doctor`, `cm init`, or `cm vacuum`) are CLI-only.
 
 ---
 
@@ -310,7 +376,7 @@ For automatic updates, set up a cron job using `embedding_worker/cron_embed.sh`.
 
 | Command | Description | Install extra |
 |---|---|---|
-| `cm` | CLI tool (33+ commands) | Core (no extra needed) |
+| `cm` | CLI tool (60+ commands) | Core (no extra needed) |
 | `cm-mcp` | MCP server for Claude Code | Core (no extra needed) |
 | `cm-embed` | Embedding worker for semantic search | `uv sync --extra embeddings` |
 
@@ -337,6 +403,8 @@ After that:
 - **CLI (`cm`):** new commands work immediately. Verify with `cm --version`.
 - **MCP server:** restart Claude Code, or run `/mcp` in a session and reconnect the `context-manager` server. The MCP process is launched fresh from the repo each time, so a restart picks up the new code.
 - **Database schema:** any new SQL migrations are applied automatically on the next `cm` call or MCP server start. No manual `psql` step.
+- **Commit hook:** if the update ships a new hook version (see CHANGELOG), refresh it with `cm hooks ~/path/to/repos --apply` and `cm git-init --global`.
+- **Long-running Claude Code sessions** keep the tool definitions they loaded at start; new tool parameters become visible in a new session.
 
 ### Why the two paths differ
 

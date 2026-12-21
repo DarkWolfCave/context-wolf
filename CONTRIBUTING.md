@@ -68,7 +68,18 @@ cm setup-mcp
 ### Run tests
 
 ```bash
-uv run pytest
+uv run --extra dev pytest
+```
+
+Database tests write to the database. They only run against a throwaway
+database named in the environment - never against the one in
+`~/.context/config.yaml` (see `tests/conftest.py`):
+
+```bash
+docker run -d --name cw-test-pg -e POSTGRES_USER=cm_test -e POSTGRES_PASSWORD=cmtest \
+  -e POSTGRES_DB=cm_test -p 127.0.0.1:55433:5432 pgvector/pgvector:0.8.7-pg18-trixie
+POSTGRES_HOST=127.0.0.1 POSTGRES_PORT=55433 POSTGRES_DATABASE=cm_test \
+  POSTGRES_USER=cm_test POSTGRES_PASSWORD=cmtest uv run --extra dev pytest
 ```
 
 ## Pull Request Guidelines

@@ -1,66 +1,34 @@
 #!/bin/bash
-# Embedding Worker Setup - Separate venv, no PyTorch
-set -e
+# Embedding Worker Setup
+#
+# Installs the worker's dependencies from the project's lock file (exact,
+# reviewed versions - no open version ranges) and downloads the ONNX model.
+# The worker then runs as `uv run cm-embed ...` from the repository, which is
+# also what cron_embed.sh uses.
+set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VENV_DIR="$SCRIPT_DIR/.venv"
-MODEL_DIR="$SCRIPT_DIR/model"
-MODEL_NAME="sentence-transformers/all-MiniLM-L6-v2"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 echo "=== Embedding Worker Setup ==="
 
-# Step 1: Create venv
-if [ ! -d "$VENV_DIR" ]; then
-    echo "Creating venv..."
-    python3 -m venv "$VENV_DIR"
-else
-    echo "Venv exists."
+if ! command -v uv &> /dev/null; then
+    echo "❌ uv not found - run ../setup.sh first (it installs uv)."
+    exit 1
 fi
 
-# Step 2: Install dependencies
-echo "Installing dependencies..."
-"$VENV_DIR/bin/pip" install --upgrade pip -q
-"$VENV_DIR/bin/pip" install -r "$SCRIPT_DIR/requirements.txt" -q
+cd "$PROJECT_DIR"
 
-# Step 3: Download ONNX model
-if [ ! -f "$MODEL_DIR/model.onnx" ]; then
-    echo "Downloading ONNX model..."
-    mkdir -p "$MODEL_DIR"
-    "$VENV_DIR/bin/python" -c "
-from huggingface_hub import hf_hub_download
-import shutil, os
+echo "Installing dependencies (locked)..."
+uv sync --locked --extra embeddings 2>&1 | tail -3
 
-model_dir = '$MODEL_DIR'
-repo = '$MODEL_NAME'
+echo "Downloading the model and configuring the schedule..."
+uv run --locked cm-embed setup
 
-# Download ONNX model file
-for filename in ['onnx/model.onnx', 'tokenizer.json', 'config.json']:
-    path = hf_hub_download(repo_id=repo, filename=filename)
-    basename = os.path.basename(filename)
-    shutil.copy2(path, os.path.join(model_dir, basename))
-    print(f'  Downloaded: {basename}')
-
-print('Model download complete.')
-"
-else
-    echo "Model already downloaded."
-fi
-
-# Step 4: Verify
 echo ""
 echo "=== Verification ==="
-"$VENV_DIR/bin/python" -c "
-import onnxruntime, tokenizers, numpy
-print(f'onnxruntime: {onnxruntime.__version__}')
-print(f'tokenizers:  {tokenizers.__version__}')
-print(f'numpy:       {numpy.__version__}')
-"
-
-echo ""
-"$VENV_DIR/bin/python" "$SCRIPT_DIR/worker.py" embed "test" > /dev/null && echo "Worker: OK" || echo "Worker: FAILED"
+uv run --locked cm-embed embed "test" > /dev/null && echo "Worker: OK" || echo "Worker: FAILED"
 
 echo ""
 echo "=== Setup Complete ==="
-echo "Worker:  $SCRIPT_DIR/worker.py"
-echo "Venv:    $VENV_DIR"
-echo "Model:   $MODEL_DIR"
+echo "Run manually: cd $PROJECT_DIR && uv run --locked cm-embed batch"

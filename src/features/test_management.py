@@ -283,6 +283,10 @@ class TestManager:
         test_case_id = cursor.fetchone()['id']
 
         self.db.conn.commit()
+        # created through cm by the user: approve exactly the written values
+        from .test_approval import store_approval
+        store_approval(self.db, test_case_id, data['command'], data.get('working_directory'))
+        self.last_update_needs_approval = False
         return test_case_id
 
     def list_test_suites(
@@ -422,6 +426,9 @@ class TestManager:
         if not data:
             return False
 
+        before = self.db.fetchone(
+            "SELECT command, working_directory, approval_mac FROM test_cases WHERE id = ?", (test_case_id,))
+
         # Build UPDATE query
         ALLOWED_FIELDS = {'name', 'description', 'command', 'tags', 'working_directory', 'timeout', 'expected_exit_code', 'priority'}
         fields = []
@@ -440,8 +447,27 @@ class TestManager:
         cursor = self.db.conn.cursor()
         cursor.execute(query, values)
         self.db.conn.commit()
+        changed = cursor.rowcount > 0
 
-        return cursor.rowcount > 0
+        self.last_update_needs_approval = False
+        if changed and before and ({'command', 'working_directory'} & set(data)):
+            # Approve what the user wrote. A field the user did not touch is
+            # only carried over if its stored value was itself approved -
+            # otherwise someone else may have changed it and the user never
+            # saw it: then the test case stays unapproved (cm test approve).
+            from .test_approval import is_approved, store_approval
+            both_new = {'command', 'working_directory'} <= set(data)
+            before_ok = is_approved(before['command'], before['working_directory'],
+                                    before.get('approval_mac'), test_case_id)
+            if both_new or before_ok:
+                store_approval(
+                    self.db, test_case_id,
+                    data.get('command', before['command']),
+                    data.get('working_directory', before['working_directory']),
+                )
+            else:
+                self.last_update_needs_approval = True
+        return changed
 
     def update_test_suite(
         self,

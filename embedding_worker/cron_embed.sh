@@ -39,7 +39,7 @@ fi
 
 # Run batch embedding via entry-point (reads config from ~/.context/config.yaml)
 cd "$PROJECT_DIR"
-if uv run cm-embed batch >> "$LOG" 2>&1; then
+if uv run --locked cm-embed batch >> "$LOG" 2>&1; then
     # Success - clear the fail marker so the next failure triggers a fresh notification
     rm -f "$FAIL_MARK"
     exit 0

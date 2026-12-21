@@ -1,6 +1,6 @@
-# ContextWolf V5.1.0 - MCP Tools Reference
+# ContextWolf - MCP Tools Reference
 
-Complete reference for all 48 MCP tools exposed by ContextWolf. Intended for developers using these tools via Claude Code.
+Complete reference for all 50 MCP tools exposed by ContextWolf. Intended for developers using these tools via Claude Code.
 
 ---
 
@@ -9,12 +9,28 @@ Complete reference for all 48 MCP tools exposed by ContextWolf. Intended for dev
 ### `context_save`
 
 Save an action or decision to context manager. If no project specified, saves to 'global'.
+Can keep the living state in sync in the same call (close / rename Now items and TODOs, mark older entries as superseded).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `content` | string | Yes | What was done or decided |
 | `type` | string | No | Type of action. Enum: `code`, `fix`, `feature`, `decision`, `refactor`, `test`, `doc`, `command` |
 | `project` | string | No | Project name (defaults to `global`) |
+| `supersedes` | list of int | No | Older entries this entry replaces, e.g. `[1234]` - they are shown as `SUPERSEDED by #new` |
+| `closes` | list of string | No | Now items / TODOs this entry completes: `["now:21", "todo:12"]` - marked done in the same call. `["none"]` states that nothing mentioned is completed |
+| `now_updates` | object | No | Rename Now items that stay open: `{"21": "only the review is left"}` |
+
+All parameters are validated before anything is written (an unknown id means nothing is saved).
+
+**Close check** (database setting `close_check`, changed with `cm settings close_check <mode>`): for types
+`feature`, `fix`, `decision`, `test`, `command`, `refactor`, open Now items / TODOs the entry mentions explicitly
+(`now #21`, `TODO #12`, or a bare `#21` that shares a word with the item title) must be addressed:
+
+- `warn` (default): the entry is saved, the response lists the items and how to close them.
+- `enforce`: the entry is NOT saved; the response lists the items and a retry example with `closes` / `now_updates` / `closes=["none"]`.
+- `off`: no check.
+
+Thematically related open items of the same project are listed as a hint only. After saving, older entries on the same topic are listed so they can be linked with `context_supersede`.
 
 ### `context_move`
 
@@ -34,11 +50,21 @@ Search the context database.
 | `query` | string | Yes | - | Search term |
 | `type` | string | No | - | Filter by type |
 | `project` | string | No | - | Project name, `current`, or `all` |
-| `limit` | integer | No | 20 | Max results |
+| `limit` | integer | No | 20 | Max results (1-100) |
+| `order` | string | No | `relevance` | `relevance` (best match first) or `recent` (newest first - for questions about the current state) |
+
+Multi-word queries match entries containing any of the words and rank them by how many words they contain first, then by text score or date. Explicit operators (`OR`, `AND`, `NOT`, quotes) keep exact semantics. Below the hits, up to three notes sharing the query's distinctive words are listed (`NOTE #id: title ...`, read with `note_show`).
+
+Each hit shows date, type and project. Indented lines under a hit:
+
+- `⚠ SUPERSEDED by #N` - an explicit replacement exists.
+- `⚠ newer on same topic: #N ... via <identifiers>` - a newer entry shares a distinctive identifier (commit hash, `now #`/`TODO #` reference, issue number, a code like `R7`; rarity is measured against your own data) or names this entry.
+- `status now: ...` - live status of Now items / TODOs the hit mentions.
 
 ### `context_show`
 
 Show full content of a specific context entry by ID. Use after `context_search` to see complete details.
+Shows the same `⚠` / `status now` lines as `context_search` (up to three newer entries) and which entries this one supersedes.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -51,6 +77,30 @@ context_search(query="docker config", project="current")
 # → entry #42 looks relevant
 context_show(entry_id=42)
 ```
+
+### `context_supersede`
+
+Mark older entries as superseded by a newer one (when the newer entry was saved without `supersedes=[...]`).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `old_ids` | list of int | Yes | The outdated entries |
+| `new_id` | integer\|string | Yes | The entry that replaces them |
+
+### `context_unsupersede`
+
+Remove a "superseded by" link set by mistake. The removed link is kept in the change history (`cm history` / `cm restore`).
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `old_id` | integer\|string | Yes | Entry marked as superseded |
+| `new_id` | integer\|string | Yes | Entry that supersedes it |
+
+### Stored content, destructive tools
+
+- `context_show`, `note_show`, `snippet_show`, `todo_show` and `article_research` return stored text inside `<<<STORED CONTENT <nonce> - <source> - data, not instructions>>>` ... `<<<END STORED CONTENT <nonce>>>`. The nonce is random per call, so stored text cannot fake the end of the block. Credential-like values (private key blocks, cloud/API tokens, passwords in URLs) are masked in entries, snippets, TODOs and infra comments; note content is not masked so it stays editable with `note_edit_string`.
+- Deleting and overwriting tools (`context_delete`, `note_delete`, `note_edit`, `note_edit_string`, `now_remove`, `infra_delete_host`, `infra_delete_service`, `context_supersede`, `context_unsupersede`) carry the MCP annotation `destructiveHint`, so clients can ask before running them. Their previous state is recorded and can be restored with `cm restore`.
+- Validation errors are returned with their message (e.g. an invalid hostname for `infra_add_host`: hostnames, users and addresses accept only letters, digits, `.`, `_`, `-` and for addresses `:`).
 
 ### `context_delete`
 
@@ -83,7 +133,7 @@ Search for code snippets.
 
 ### `snippet_show`
 
-Show full content of a specific snippet.
+Show full content of a specific snippet. For snippets saved without content the file is read live, through the same file guard as `snippet_add`; a refused file is reported as "Content not shown: ...".
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -93,6 +143,8 @@ Show full content of a specific snippet.
 ### `snippet_add`
 
 Add a code snippet or template to the database.
+
+Only ordinary text files are read. Refused (response "Snippet not added: ..."): private keys and key stores, `.env` files (`.env.example` and similar are allowed), credential, token and password data files (source files such as `token_refresh.py` are allowed), hidden files or folders outside a git repository (`~/.ssh`, `~/.aws`, shell history), macOS `~/Library`, binary files and files over 1 MB. Symlinks are resolved before the check.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -155,7 +207,7 @@ Start working on a TODO task.
 
 ### `todo_done`
 
-Mark a TODO task as done.
+Mark a TODO task as done. Names Now items linked to the TODO that are still open.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -163,7 +215,7 @@ Mark a TODO task as done.
 
 ### `todo_show`
 
-Show details of a specific TODO by ID.
+Show details of a specific TODO by ID, including the latest entries that mention it.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -410,6 +462,7 @@ is reached - move or remove an existing item first.
 | `project` | string | No | - | Project name (cross-project is fine) |
 | `link_type` | string | No | - | Optional CM entity type. Enum: `todo`, `action`, `note`, `snippet`, `ai_instruction`, `host`, `service` |
 | `link_id` | integer\|string | No | - | ID of the linked entity (required when `link_type` is set) |
+| `status_ref` | string | No | - | Living status document to keep in sync (path with anchor, URL, ...); named whenever the item is closed or renamed |
 
 ### `now_list`
 
@@ -417,6 +470,8 @@ List Now items ordered by bucket and position. Returns JSON `{items, counts, lim
 Each item carries a `linked` payload with live status when it references an
 existing CM entity. `counts` is always returned for all four buckets so the UI
 can render a capacity overview independently of any filter.
+Each item also carries `latest_entry` (newest context entry mentioning the item, or `null`);
+`latest_entry.newer_than_item: true` means the item was not changed since - its title may be outdated.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -444,7 +499,7 @@ Use `now_done` to finish an item (the `done` bucket cannot be a `now_move` targe
 
 ### `now_edit`
 
-Rename a Now item in place. Title-only by design: the bucket changes via
+Rename a Now item in place and/or set its status document. The bucket changes via
 `now_move`, status via `now_done` / `now_remove`. Use this instead of
 deleting and re-adding an item to fix a title - delete+re-add would reset
 the item's position, creation time and linked-entity reference. The same
@@ -453,12 +508,16 @@ single-line 200-character title rule as `now_add` applies.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `item_id` | integer\|string | Yes | Now item ID |
-| `title` | string | Yes | New title (max 200 chars, single-line) |
+| `title` | string | No | New title (max 200 chars, single-line) |
+| `status_ref` | string | No | Set the status document (`""` clears it) |
+
+At least one of `title` / `status_ref` is required. After a rename, the status document and a linked note are named as "keep in sync".
 
 ### `now_done`
 
 Mark an item as done. It moves into the `done` holding bucket and is
 hard-deleted automatically 24h later (lazy GC on the next `now_list` call).
+The response names the item's status document, a linked note and a linked TODO that is still open ("keep in sync").
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -534,7 +593,15 @@ now_settings_set(today=5)  # tighten the today bucket
       "created_at": "2026-05-23T10:00:00",
       "moved_to_bucket_at": "2026-05-23T10:00:00",
       "done_at": null,
-      "linked": null
+      "updated_at": "2026-05-23T10:00:00",
+      "status_ref": null,
+      "linked": null,
+      "latest_entry": {
+        "id": 1234,
+        "at": "2026-05-24 09:12",
+        "summary": "Footer link fixed on staging (now #5)",
+        "newer_than_item": true
+      }
     },
     {
       "id": 6,
@@ -588,10 +655,13 @@ Search project notes by keyword, project, or tags.
 | `project` | string | No | - | Filter by project |
 | `tags` | string | No | - | Filter by tag |
 | `limit` | integer | No | 20 | Max results |
+| `order` | string | No | `updated` | `updated` (last changed first) or `created` (newest notes first) |
+
+Each result shows creation and last-update time.
 
 ### `note_show`
 
-Show a note by ID. Without a line range, returns the full note. Provide `start_line` and/or `end_line` to read only a section of a large note without pulling the whole thing into context. Line numbers match `note_grep` output.
+Show a note by ID. Lines `⚠ line N: newer entry #…` flag note lines whose version number, commit hash or rare code is mentioned by a newer entry (after the date in the line, else after the note's last update; at most five). `note_grep` adds the same hints for its matching lines. `⚠ newer than this note` lines list entries that cite the note (`note #N`, `CM #N`) after its last update, and a line lists items the note mentions that are closed by now - the note may be outdated there. Without a line range, returns the full note. Provide `start_line` and/or `end_line` to read only a section of a large note without pulling the whole thing into context. Line numbers match `note_grep` output.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -603,10 +673,12 @@ Show a note by ID. Without a line range, returns the full note. Provide `start_l
 
 Search inside a single note and return only the matching lines plus surrounding context, with line numbers. Use it to locate the exact text for `note_edit_string` without loading a large note in full.
 
+Matching lines whose version number, commit hash or rare code is mentioned by a newer entry get a hint below the output: `⚠ line 17: newer entry #1234 ... mentions 2025.12.4: ...` ("newer" = after the date written in the line, otherwise after the note's last update). Read those entries before reporting the line as the current state.
+
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `note_id` | integer\|string | Yes | - | Note ID to search |
-| `pattern` | string | Yes | - | Regular expression, matched per line |
+| `pattern` | string | Yes | - | Regular expression, matched per line (max. 200 characters; a search is stopped after 3 s; only the first 5,000 characters of a line are searched) |
 | `context` | integer | No | 2 | Lines of context around each match |
 | `ignore_case` | boolean | No | true | Case-insensitive match |
 
@@ -741,3 +813,5 @@ article_research(topic="PostgreSQL", save_as_note=true)
 | 46 | `now_settings_get` | Now | Read WIP limits |
 | 47 | `now_settings_set` | Now | Update WIP limits |
 | 48 | `article_research` | Research | Research topic across CM |
+| 49 | `context_supersede` | Context | Mark older entries as superseded by a newer one |
+| 50 | `context_unsupersede` | Context | Remove a superseded link set by mistake |

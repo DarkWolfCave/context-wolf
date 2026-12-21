@@ -183,25 +183,6 @@ class Config:
         return self.custom_keywords.get(key, default)
 
     @staticmethod
-    def get_db_path(custom_path: str = None) -> Path:
-        """
-        Get database path with fallback to default.
-
-        Args:
-            custom_path: Custom database path (optional)
-
-        Returns:
-            Path to database file
-        """
-        if custom_path:
-            path = Path(custom_path)
-        else:
-            path = Path.home() / '.context' / 'global.db'
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path
-
-    @staticmethod
     def get_project_name() -> str:
         """
         Detect project name from Git root or current directory.

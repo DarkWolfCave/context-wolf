@@ -9,6 +9,29 @@ import json
 from typing import List, Dict, Optional, Tuple
 from ..core.database import Database
 
+import re as _re
+
+# Hostnames / SSH aliases and users are shown to assistants as connection
+# data. Only plain name characters are accepted, so a stored value cannot
+# carry a shell command ("web01; curl x | sh") into a later session.
+_HOSTNAME_RE = _re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+_ADDRESS_RE = _re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
+_USER_RE = _re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MAX_COMMENT_LENGTH = 2000
+
+
+def validate_host_fields(hostname: str = None, ip: str = None, user: str = None,
+                         comment: str = None) -> None:
+    """Raise ValueError for values that do not look like plain connection data."""
+    if hostname is not None and not _HOSTNAME_RE.fullmatch(hostname):
+        raise ValueError("Invalid hostname: only letters, digits, '.', '_' and '-' are allowed")
+    if ip and not _ADDRESS_RE.fullmatch(ip):
+        raise ValueError("Invalid address: only letters, digits, '.', ':', '_' and '-' are allowed")
+    if user and not _USER_RE.fullmatch(user):
+        raise ValueError("Invalid user: only letters, digits, '.', '_' and '-' are allowed")
+    if comment is not None and len(comment) > MAX_COMMENT_LENGTH:
+        raise ValueError(f"Comment too long (max {MAX_COMMENT_LENGTH} characters)")
+
 
 class InfrastructureManager:
     """
@@ -79,6 +102,8 @@ class InfrastructureManager:
 
         if location and location not in ('local', 'extern'):
             raise ValueError(f"Invalid location: {location}. Must be 'local' or 'extern'")
+
+        validate_host_fields(hostname=hostname, ip=ip, user=user, comment=comment)
 
         # Get project_id if project scope
         project_id = None
@@ -294,6 +319,8 @@ class InfrastructureManager:
             updates.append('ip = %s')
             params.append(ip)
 
+        validate_host_fields(ip=ip, user=user, comment=comment)
+
         if port is not None:
             updates.append('port = %s')
             params.append(port)
@@ -336,6 +363,9 @@ class InfrastructureManager:
 
         cursor = self.conn.cursor()
         try:
+            prev = cursor.execute("SELECT * FROM infra_hosts WHERE hostname = %s", (hostname,)).fetchone()
+            if prev:
+                self._history().record("infra_host", prev["id"], "edit", dict(prev))
             params.append(hostname)
             sql = f"""
                 UPDATE infra_hosts
@@ -349,6 +379,12 @@ class InfrastructureManager:
 
         finally:
             cursor.close()
+
+    def _history(self):
+        if getattr(self, "_history_mgr", None) is None:
+            from .history import HistoryManager
+            self._history_mgr = HistoryManager(self.db)
+        return self._history_mgr
 
     def delete_host(self, hostname: str, force: bool = False) -> Tuple[bool, str]:
         """
@@ -378,6 +414,12 @@ class InfrastructureManager:
 
             if service_count > 0 and not force:
                 return False, f"Host has {service_count} service(s). Use --force to delete anyway."
+
+            # Keep the previous state for `cm restore`
+            host_row = cursor.execute("SELECT * FROM infra_hosts WHERE id = %s", (host_id,)).fetchone()
+            svc_rows = cursor.execute("SELECT * FROM infra_services WHERE host_id = %s", (host_id,)).fetchall()
+            self._history().record("infra_host", host_id, "delete",
+                                   {"host": dict(host_row), "services": [dict(s) for s in svc_rows]})
 
             # Delete host (CASCADE will delete services)
             cursor.execute("DELETE FROM infra_hosts WHERE hostname = %s", (hostname,))
@@ -431,6 +473,7 @@ class InfrastructureManager:
         Returns:
             Service ID
         """
+        validate_host_fields(comment=comment)
         cursor = self.conn.cursor()
 
         try:
@@ -584,6 +627,7 @@ class InfrastructureManager:
         Returns:
             True if updated, False if service not found
         """
+        validate_host_fields(comment=comment)
         # Build update query dynamically
         updates = []
         params = []
@@ -626,6 +670,12 @@ class InfrastructureManager:
 
         cursor = self.conn.cursor()
         try:
+            prev = cursor.execute("""
+                SELECT * FROM infra_services
+                WHERE host_id = (SELECT id FROM infra_hosts WHERE hostname = %s) AND service_name = %s
+            """, (hostname, service_name)).fetchone()
+            if prev:
+                self._history().record("infra_service", prev["id"], "edit", dict(prev))
             params.extend([hostname, service_name])
             sql = f"""
                 UPDATE infra_services
@@ -655,6 +705,12 @@ class InfrastructureManager:
         cursor = self.conn.cursor()
 
         try:
+            for svc in cursor.execute("""
+                SELECT * FROM infra_services
+                WHERE host_id = (SELECT id FROM infra_hosts WHERE hostname = %s)
+                AND service_name = %s
+            """, (hostname, service_name)).fetchall():
+                self._history().record("infra_service", svc["id"], "delete", dict(svc))
             cursor.execute("""
                 DELETE FROM infra_services
                 WHERE host_id = (SELECT id FROM infra_hosts WHERE hostname = %s)

@@ -27,6 +27,10 @@ from tokenizers import Tokenizer
 # Configuration
 SCRIPT_DIR = Path(__file__).parent
 MODEL_DIR = SCRIPT_DIR / "model"
+# Model files are downloaded from this exact revision (commit of the model
+# repository, verified 2026-12-21 to contain onnx/model.onnx, tokenizer.json
+# and config.json) - a later change upstream cannot slip in unnoticed.
+MODEL_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 MAX_SEQ_LENGTH = 256  # all-MiniLM-L6-v2 max tokens
 EMBEDDING_DIM = 384
 BATCH_SIZE = 32  # entries per DB batch
@@ -315,7 +319,7 @@ def cmd_setup(args):
             model_dir.mkdir(parents=True, exist_ok=True)
             repo = "sentence-transformers/all-MiniLM-L6-v2"
             for filename in ['onnx/model.onnx', 'tokenizer.json', 'config.json']:
-                path = hf_hub_download(repo_id=repo, filename=filename)
+                path = hf_hub_download(repo_id=repo, filename=filename, revision=MODEL_REVISION)
                 basename = os.path.basename(filename)
                 sh.copy2(path, str(model_dir / basename))
                 print(f"  Downloaded: {basename}")

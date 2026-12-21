@@ -22,12 +22,12 @@
 
 services:
   postgres:
-    image: pgvector/pgvector:0.8.7-pg18-trixie@sha256:9d9c930220cb9bf2f956d10a8f909cf9973d9672ca0278aef2c1e6facccad2e0
+    image: pgvector/pgvector:0.8.7-pg18-trixie@sha256:ab49524d18df7200b74ac9a475e1db6297fc1eb57da4c214c63d10ecc4b754fa
     container_name: cm_postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-cm_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-context_manager}
       TZ: ${TZ:-Europe/Berlin}
     command: >-
@@ -39,11 +39,27 @@ services:
     volumes:
       - ./data/postgres:/var/lib/postgresql
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      # POSTGRES_BIND decides who can reach the database. New installs get
+      # 127.0.0.1 from .env.example (this machine only). Set 0.0.0.0 in .env
+      # only for a database server that other machines connect to - with a
+      # strong password and a firewall. Unset falls back to 0.0.0.0 so that
+      # existing remote setups keep working after an update.
+      - "${POSTGRES_BIND:-0.0.0.0}:${POSTGRES_PORT:-5432}:5432"
     networks:
       - contextwolf-net
     security_opt:
       - no-new-privileges:true
+    # Only the capabilities the postgres entrypoint needs (switching to the
+    # postgres user, fixing ownership of the data directory).
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    pids_limit: 200
     shm_size: 128m
     mem_limit: 512m
     cpus: 1.0

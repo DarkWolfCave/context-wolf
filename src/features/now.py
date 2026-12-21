@@ -49,6 +49,9 @@ DONE_TTL_HOURS = 24
 # CHECK constraint on now_settings).
 MAX_BUCKET_LIMIT = 100
 
+# Max length of a status document reference (matches now_items.status_ref)
+STATUS_REF_MAX = 300
+
 DEFAULT_LIMITS: Dict[str, int] = {
     "today": 7,
     "week": 20,
@@ -216,6 +219,15 @@ class NowManager:
         """
         cutoff = datetime.now() - timedelta(hours=DONE_TTL_HOURS)
         cursor = self.conn.cursor()
+        expired = cursor.execute(
+            "SELECT * FROM now_items WHERE bucket = 'done' AND done_at IS NOT NULL AND done_at < ?",
+            (cutoff,),
+        ).fetchall()
+        if not expired:
+            return 0
+        for row in expired:
+            # finished items leave the list, but stay restorable (cm restore)
+            self._history().record("now_item", row["id"], "delete", dict(row), source="done-bucket cleanup")
         cursor.execute(
             "DELETE FROM now_items "
             "WHERE bucket = 'done' "
@@ -263,9 +275,16 @@ class NowManager:
         project_name: Optional[str] = None,
         linked_type: Optional[str] = None,
         linked_id: Optional[int] = None,
+        status_ref: Optional[str] = None,
     ) -> int:
-        """Create a new Now item. Raises NowLimitExceeded when the bucket is full."""
+        """Create a new Now item. Raises NowLimitExceeded when the bucket is full.
+
+        ``status_ref`` optionally names a living status document (file path,
+        URL or note) that must be kept in sync when the item changes; it is
+        echoed back whenever the item is closed or renamed.
+        """
         title = self._clean_title(title)
+        status_ref = self._clean_status_ref(status_ref)
 
         bucket = self._validate_active_bucket(bucket)
         linked_type, linked_id = self._validate_link(linked_type, linked_id)
@@ -286,11 +305,11 @@ class NowManager:
         cursor.execute(
             """
             INSERT INTO now_items (
-                bucket, title, project_id, linked_type, linked_id, position
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                bucket, title, project_id, linked_type, linked_id, position, status_ref
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             """,
-            (bucket, title, project_id, linked_type, linked_id, position),
+            (bucket, title, project_id, linked_type, linked_id, position, status_ref),
         )
         new_id = cursor.fetchone()["id"]
         self.conn.commit()
@@ -327,6 +346,7 @@ class NowManager:
             SET bucket = ?,
                 position = ?,
                 moved_to_bucket_at = NOW(),
+                updated_at = NOW(),
                 done_at = NULL
             WHERE id = ?
             """,
@@ -334,6 +354,31 @@ class NowManager:
         )
         self.conn.commit()
         return {"id": item_id, "bucket": to_bucket, "moved": True, "from": old_bucket}
+
+    @staticmethod
+    def _clean_status_ref(status_ref: Optional[str]) -> Optional[str]:
+        if status_ref is None:
+            return None
+        cleaned = " ".join(str(status_ref).split())
+        if not cleaned:
+            return None
+        if len(cleaned) > STATUS_REF_MAX:
+            raise ValueError(f"status_ref too long ({len(cleaned)} > {STATUS_REF_MAX} chars)")
+        return cleaned
+
+    def set_status_ref(self, item_id: int, status_ref: Optional[str]) -> Dict[str, Any]:
+        """Set or clear (empty string) the status document of a Now item."""
+        cleaned = self._clean_status_ref(status_ref)
+        cursor = self.conn.cursor()
+        row = cursor.execute("SELECT id FROM now_items WHERE id = ?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError(f"Now item #{item_id} not found")
+        cursor.execute(
+            "UPDATE now_items SET status_ref = ?, updated_at = NOW() WHERE id = ?",
+            (cleaned, item_id),
+        )
+        self.conn.commit()
+        return {"id": item_id, "status_ref": cleaned}
 
     def edit_title(self, item_id: int, title: str) -> Dict[str, Any]:
         """Rename an existing Now item in place.
@@ -352,8 +397,9 @@ class NowManager:
         if not row:
             raise ValueError(f"Now item #{item_id} not found")
 
+        self._history().record("now_title", item_id, "edit", {"title": row["title"]})
         cursor.execute(
-            "UPDATE now_items SET title = ? WHERE id = ?",
+            "UPDATE now_items SET title = ?, updated_at = NOW() WHERE id = ?",
             (title, item_id),
         )
         self.conn.commit()
@@ -375,7 +421,8 @@ class NowManager:
             SET bucket = 'done',
                 position = ?,
                 done_at = NOW(),
-                moved_to_bucket_at = NOW()
+                moved_to_bucket_at = NOW(),
+                updated_at = NOW()
             WHERE id = ?
             """,
             (position, item_id),
@@ -392,9 +439,17 @@ class NowManager:
         if not existing:
             raise ValueError(f"Now item #{item_id} not found")
 
+        full = cursor.execute("SELECT * FROM now_items WHERE id = ?", (item_id,)).fetchone()
+        self._history().record("now_item", item_id, "delete", dict(full))
         cursor.execute("DELETE FROM now_items WHERE id = ?", (item_id,))
         self.conn.commit()
         return True
+
+    def _history(self):
+        if getattr(self, "_history_mgr", None) is None:
+            from .history import HistoryManager
+            self._history_mgr = HistoryManager(self.db)
+        return self._history_mgr
 
     def reorder_bucket(self, bucket: str, ordered_ids: List[int]) -> int:
         """Rewrite the `position` of items in a bucket from a caller-provided order."""
@@ -443,7 +498,8 @@ class NowManager:
             SELECT n.id, n.bucket, n.title,
                    p.name AS project,
                    n.linked_type, n.linked_id,
-                   n.position, n.created_at, n.moved_to_bucket_at, n.done_at
+                   n.position, n.created_at, n.moved_to_bucket_at, n.done_at,
+                   n.updated_at, n.status_ref
             FROM now_items n
             LEFT JOIN projects p ON n.project_id = p.id
             WHERE n.id = ?
@@ -496,7 +552,8 @@ class NowManager:
             SELECT n.id, n.bucket, n.title,
                    p.name AS project,
                    n.linked_type, n.linked_id,
-                   n.position, n.created_at, n.moved_to_bucket_at, n.done_at
+                   n.position, n.created_at, n.moved_to_bucket_at, n.done_at,
+                   n.updated_at, n.status_ref
             FROM now_items n
             LEFT JOIN projects p ON n.project_id = p.id
             WHERE {' AND '.join(where_parts)}
@@ -553,6 +610,8 @@ class NowManager:
             "created_at": _iso(row.get("created_at")),
             "moved_to_bucket_at": _iso(row.get("moved_to_bucket_at")),
             "done_at": _iso(row.get("done_at")),
+            "updated_at": _iso(row.get("updated_at")),
+            "status_ref": row.get("status_ref"),
         }
 
     def _resolve_link(

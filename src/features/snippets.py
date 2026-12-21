@@ -6,6 +6,7 @@ Architecture: Features Layer (depends on Core + Domain)
 """
 
 import json
+import sys
 import hashlib
 import zlib
 import re
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import List, Dict, Optional
 
 from ..core.database import Database
+from ..core.file_guard import FileGuardError, read_text_guarded
+from ..core.helpers import bounded_decompress
 
 
 class SnippetManager:
@@ -113,6 +116,9 @@ class SnippetManager:
 
         Raises:
             FileNotFoundError: If file doesn't exist
+            FileGuardError: If the file may not be read (secret, hidden path
+                outside a git repository, ~/Library, > 1 MB, binary) - see
+                src/core/file_guard.py
 
         Features:
         - Auto-detects file type
@@ -120,10 +126,11 @@ class SnippetManager:
         - Compresses content if >1KB
         - Updates existing snippets if changed
         """
-        file_path = Path(file_path).resolve()
-
-        if not file_path.exists():
-            raise FileNotFoundError(f"File not found: {file_path}")
+        # Refuses secrets, hidden paths outside repositories, ~/Library,
+        # oversized and binary files before anything is read.
+        content = read_text_guarded(file_path)
+        file_path = Path(file_path).expanduser().resolve()
+        line_count = len(content.splitlines())
 
         if not name:
             name = file_path.stem
@@ -131,14 +138,6 @@ class SnippetManager:
         file_stat = file_path.stat()
         file_size = file_stat.st_size
         last_modified = int(file_stat.st_mtime)
-
-        try:
-            content = file_path.read_text(encoding='utf-8')
-            line_count = len(content.splitlines())
-        except Exception as e:
-            print(f"Warning: Could not read file as text: {e}")
-            content = ""
-            line_count = 0
 
         md5_hash = hashlib.md5(content.encode(), usedforsecurity=False).hexdigest()
 
@@ -158,9 +157,10 @@ class SnippetManager:
 
         if existing:
             if existing['md5_hash'] == md5_hash:
-                print(f"⚠️ Snippet '{name}' already exists with same content")
+                print(f"⚠️ Snippet '{name}' already exists with same content", file=sys.stderr)
                 return existing['id']
             else:
+                self._record_previous(existing['id'])
                 cursor.execute("""
                     UPDATE snippets SET
                         file_path = %s, description = %s, file_type = %s,
@@ -175,7 +175,7 @@ class SnippetManager:
                     last_modified, existing['id']
                 ))
                 snippet_id = existing['id']
-                print(f"✅ Updated snippet '{name}'")
+                print(f"✅ Updated snippet '{name}'", file=sys.stderr)
         else:
             cursor.execute("""
                 INSERT INTO snippets (
@@ -192,7 +192,7 @@ class SnippetManager:
             ))
             snippet_id = cursor.fetchone()['id']
 
-            print(f"✅ Added snippet '{name}'")
+            print(f"✅ Added snippet '{name}'", file=sys.stderr)
 
         if store_content and content:
             compressed = zlib.compress(content.encode()) if len(content) > 1024 else None
@@ -207,6 +207,22 @@ class SnippetManager:
 
         self.conn.commit()
         return snippet_id
+
+    def _record_previous(self, snippet_id: int) -> None:
+        """Keep the previous version before a snippet of the same name is
+        overwritten (cm history / cm restore). Fails closed."""
+        from .history import HistoryManager
+        row = self.db.fetchone("SELECT * FROM snippets WHERE id = %s", (snippet_id,))
+        if not row:
+            return
+        row = {k: v for k, v in dict(row).items() if k != "search_vector"}
+        content = None
+        c = self.db.fetchone(
+            "SELECT content, content_compressed FROM snippet_content WHERE snippet_id = %s", (snippet_id,))
+        if c:
+            content = c["content"] if c["content"] is not None else (
+                bounded_decompress(c["content_compressed"]).decode() if c["content_compressed"] else None)
+        HistoryManager(self.db).record("snippet", snippet_id, "edit", {"row": row, "content": content})
 
     def _detect_file_type(self, file_path: Path) -> str:
         """
@@ -392,10 +408,16 @@ class SnippetManager:
 
         if full_content:
             if result['content_compressed']:
-                result['content'] = zlib.decompress(result['content_compressed']).decode()
+                result['content'] = bounded_decompress(result['content_compressed']).decode()
             elif not result['content']:
+                # Snippet saved without content: read the file live, but only
+                # through the guard (file_path may have been set via the GUI
+                # or directly in the database).
                 try:
-                    result['content'] = Path(result['file_path']).read_text()
+                    result['content'] = read_text_guarded(result['file_path'])
+                except FileGuardError as exc:
+                    result['content'] = None
+                    result['content_refused'] = str(exc)
                 except Exception:
                     result['content'] = None
 
@@ -447,10 +469,16 @@ class SnippetManager:
 
         if full_content:
             if result['content_compressed']:
-                result['content'] = zlib.decompress(result['content_compressed']).decode()
+                result['content'] = bounded_decompress(result['content_compressed']).decode()
             elif not result['content']:
+                # Snippet saved without content: read the file live, but only
+                # through the guard (file_path may have been set via the GUI
+                # or directly in the database).
                 try:
-                    result['content'] = Path(result['file_path']).read_text()
+                    result['content'] = read_text_guarded(result['file_path'])
+                except FileGuardError as exc:
+                    result['content'] = None
+                    result['content_refused'] = str(exc)
                 except Exception:
                     result['content'] = None
 
